@@ -39,6 +39,8 @@ export function matchesFilter(patterns: string[], value: string): boolean {
 /** What is happening in git that may start workflows. */
 export interface PushScenario {
   branch: string;
+  /** Set when a tag is pushed and not a branch. */
+  tag?: string;
   defaultBranch: string;
   /** Whether a pull request from this branch is open, which adds a `pull_request` event. */
   pullRequest: boolean;
@@ -77,12 +79,29 @@ function branchAllows(filter: Record<string, unknown>, branch: string): boolean 
   return true;
 }
 
-/** Which events of this workflow a branch push sets off. */
+/** Path filters do not apply to tags. With only a branch filter, tags start nothing. */
+function tagAllows(filter: Record<string, unknown>, tag: string): boolean {
+  if (filter.tags !== undefined) return matchesFilter(list(filter.tags), tag);
+  if (filter['tags-ignore'] !== undefined) return !matchesFilter(list(filter['tags-ignore']), tag);
+  return filter.branches === undefined && filter['branches-ignore'] === undefined;
+}
+
+/** Whether a push to a branch other than the main one, or a pull request, can start this workflow. */
+export function startsOnBranches(on: unknown): boolean {
+  const { push, pull_request: pr } = normaliseOn(on);
+  if (pr) return true;
+  if (!push) return false;
+  if (push.branches === undefined) return push['branches-ignore'] !== undefined || (push.tags === undefined && push['tags-ignore'] === undefined);
+  return !list(push.branches).every((b) => b === 'main' || b === 'master');
+}
+
+/** Which events of this workflow a push sets off. */
 export function eventsFor(on: unknown, s: PushScenario): EventName[] {
   const events = normaliseOn(on);
   const out: EventName[] = [];
 
   const push = events.push;
+  if (s.tag !== undefined) return push && tagAllows(push, s.tag) ? ['push'] : [];
   if (push) {
     const branchFilter = push.branches !== undefined || push['branches-ignore'] !== undefined;
     const tagsOnly = !branchFilter && (push.tags !== undefined || push['tags-ignore'] !== undefined);

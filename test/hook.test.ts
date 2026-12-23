@@ -79,6 +79,22 @@ test('does not count pushes that start nothing, or the same commit twice', async
   assert.equal((await run('git', ['push', 'origin', '--delete', 'feature/x'], work)).code, 0);
 });
 
+test('counts tags, which share one limit', async (t) => {
+  const { work, git } = gitRepo(t, {
+    '.github/workflows/release.yml': "on: { push: { tags: ['v*'] } }\njobs: { r: { runs-on: macos-latest, if: \"startsWith(github.ref, 'refs/tags/')\", steps: [] } }\n",
+    '.pushfuse.yml': 'limits: { pushes-per-hour: 2 }',
+  });
+  await cli(['arm'], work);
+  const push = (tag: string) => {
+    git('tag', tag);
+    return run('git', ['push', 'origin', tag], work);
+  };
+  assert.match((await push('v1')).err, /starts 1 CI job, about \$0\.31/);
+  assert.match((await push('notes')).err, /starts no CI jobs/);
+  assert.equal((await push('v2')).code, 0);
+  assert.match((await push('v3')).err, /push to "v3" stopped, because this would be push 3/);
+});
+
 test('only-agents leaves people alone', async (t) => {
   const { commitAndPush } = await armed(t, 'only-agents: true\nlimits: { pushes-per-hour: 0 }');
   assert.equal((await commitAndPush()).code, 0);
@@ -114,7 +130,12 @@ test('disarm removes its own hook', async (t) => {
 test('reads what git sends to the hook', () => {
   const z = '0'.repeat(40);
   const refs = parseRefs(`refs/heads/a 1111 refs/heads/b ${z}\nrefs/tags/v1 2222 refs/tags/v1 ${z}\n(delete) ${z} refs/heads/c 3333\n`);
-  assert.deepEqual(refs, [{ localSha: '1111', branch: 'b', remoteSha: z }]);
+  assert.deepEqual(refs, [
+    { localSha: '1111', ref: 'refs/heads/b', branch: 'b', remoteSha: z },
+    { localSha: '2222', ref: 'refs/tags/v1', tag: 'v1', remoteSha: z },
+  ]);
+  const four = [1, 2, 3, 4].map((n) => `refs/tags/v${n} 2222 refs/tags/v${n} ${z}\n`).join('');
+  assert.deepEqual(parseRefs(four), []);
   assert.deepEqual(parseRefs(''), []);
 });
 

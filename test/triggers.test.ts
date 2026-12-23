@@ -37,6 +37,17 @@ test('works out which events a push sets off', () => {
   assert.deepEqual(eventsFor({ push: { 'branches-ignore': 'feature/**' } }, pr), []);
 });
 
+test('works out what a pushed tag sets off', () => {
+  const tag = { ...pr, pullRequest: false, tag: 'v1.2.0', files: ['docs/a.md'] };
+  assert.deepEqual(eventsFor('push', tag), ['push']);
+  assert.deepEqual(eventsFor({ push: { tags: ['v*'] } }, tag), ['push']);
+  assert.deepEqual(eventsFor({ push: { tags: ['beta-*'] } }, tag), []);
+  assert.deepEqual(eventsFor({ push: { 'tags-ignore': ['v1.*'] } }, tag), []);
+  assert.deepEqual(eventsFor({ push: { branches: ['**'] } }, tag), []);
+  assert.deepEqual(eventsFor({ push: { paths: ['src/**'] } }, tag), ['push']);
+  assert.deepEqual(eventsFor(['pull_request', 'release'], tag), []);
+});
+
 test('path filters use the files of the push, and of the pull request', () => {
   const on = { push: { 'paths-ignore': ['docs/**'] }, pull_request: { paths: ['src/**'] } };
   assert.deepEqual(eventsFor(on, { ...pr, files: ['docs/a.md'], prFiles: ['docs/a.md', 'src/a.ts'] }), ['pull_request']);

@@ -19,6 +19,7 @@ It reads your workflow files and nothing else. It needs no token and no account,
 ```sh
 npx github:rajak73/pushfuse fix     # show the missing time limits and cancel rules
 npx github:rajak73/pushfuse arm     # stop runaway pushes from this clone
+npx github:rajak73/pushfuse guard   # show how to stop them on GitHub too
 ```
 
 ## What it does
@@ -27,6 +28,7 @@ npx github:rajak73/pushfuse arm     # stop runaway pushes from this clone
 |---|---|
 | `scan` | How many jobs one push starts, what they cost, and what makes them expensive |
 | `fix` | Adds `timeout-minutes` and `concurrency` where they are missing. It only inserts lines, and only with `--write` |
+| `guard` | Puts the same limit in front of your jobs on GitHub. It only inserts lines, and only with `--write` |
 | `arm` | A `pre-push` hook that stops a push once the branch or repository is over its limit |
 | `status` | What this clone has pushed in the last 24 hours |
 | `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
@@ -53,7 +55,7 @@ Agents that work side by side in git worktrees share one budget.
 
 ### The action catches what the hook can't
 
-A hook lives on one machine, and `git push --no-verify` skips it. The action checks the same limits on GitHub, from the real run history, before your expensive jobs start:
+A hook lives on one machine, and `git push --no-verify` skips it. The action checks the same limits on GitHub, from the real run history, before your expensive jobs start. `pushfuse guard --write` adds it to your workflows:
 
 ```yaml
 jobs:
@@ -102,7 +104,7 @@ Run `pushfuse report` once, and the hook uses your real run times in place of th
 - **The dollars are estimates.** They come from [GitHub's price list](https://docs.github.com/en/billing/reference/actions-runner-pricing) and leave out your plan's included usage, storage and Copilot. Your invoice has the final word.
 - **The hook is a guard rail and not a lock.** An agent that wants to get past it can. Use the action too, and set a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) with "Stop usage" on as the last line.
 - **Some things are only known at run time,** such as step outputs and matrices built by a script. pushfuse counts those jobs and says how many there are.
-- **Pushed tags, scheduled runs and manual runs** are not counted by the hook. The action counts their cost.
+- **Scheduled and manual runs** are not counted by the hook. The action counts their cost.
 - **When pushfuse can't decide, it lets the push through** and says why. A bug here should never keep you from your work.
 
 ## How common is this?

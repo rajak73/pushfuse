@@ -104,6 +104,7 @@ Run `pushfuse report` once, and the hook uses your real run times in place of th
 - **The dollars are estimates.** They come from [GitHub's price list](https://docs.github.com/en/billing/reference/actions-runner-pricing) and leave out your plan's included usage, storage and Copilot. Your invoice has the final word.
 - **The hook is a guard rail and not a lock.** An agent that wants to get past it can. Use the action too, and set a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) with "Stop usage" on as the last line.
 - **Some things are only known at run time,** such as step outputs and matrices built by a script. pushfuse counts those jobs and says how many there are.
+- **Pushes to your default branch** only count towards the limit for the whole repository when the action checks them, so a busy team can merge all day. The hook counts them like any other branch.
 - **Scheduled and manual runs** are not counted by the hook. The action counts their cost.
 - **When pushfuse can't decide, it lets the push through** and says why. A bug here should never keep you from your work.
 

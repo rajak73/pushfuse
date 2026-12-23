@@ -90,6 +90,18 @@ test('the action counts pushes, not workflows, and stops before reading any job'
   assert.equal(r.calls.some((c) => c.endsWith('/jobs')), false);
 });
 
+test('merges to the default branch have no hourly limit, only the one for the repository', async (t) => {
+  const runs = [2, 3, 4].map((id) => makeRun(id, id));
+  const event = { repository: { private: true, default_branch: 'feature/x' } };
+  const ok = await runAction(t, routes(runs, {}), { 'pushes-per-hour': '1' }, event);
+  assert.equal(ok.code, 0);
+  const fork = { ...event, pull_request: { number: 7, head: { sha: 'sha1', ref: 'feature/x', repo: { full_name: 'me/app' } } } };
+  assert.equal((await runAction(t, routes(runs, {}), { 'pushes-per-hour': '1', 'override-label': '' }, fork)).code, 1);
+  assert.match(ok.summary, /in an hour \| 4 \| none/);
+  const spent = { 2: [makeJob(2, 1)] };
+  assert.match((await runAction(t, routes(runs, spent), { 'usd-per-day': '0' }, event)).out, /this repository would reach/);
+});
+
 test('the action reads limits from the default branch', async (t) => {
   const config: Route = (url) => (url.pathname.endsWith('/contents/.pushfuse.yml') ? { body: 'limits: { pushes-per-hour: 0 }' } : undefined);
   const r = await runAction(t, routes([makeRun(1, 1)], {}, config));

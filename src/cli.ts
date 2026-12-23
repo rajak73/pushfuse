@@ -200,7 +200,13 @@ function runArm(): void {
   if (!bundle.endsWith('js')) throw new UserError('build first with "npm run build", then run dist/pushfuse.js');
   const result = arm(cwd, bundle);
   if (!result.ok) {
-    print(yellow('This repository already has a pre-push hook, and pushfuse did not change it.'));
+    print(
+      yellow(
+        result.shared
+          ? 'Your git hooks are in a folder that other repositories may share, so pushfuse did not change it.'
+          : 'This repository already has a pre-push hook, and pushfuse did not change it.',
+      ),
+    );
     print(`Add this line to ${result.path}, before anything that reads standard input:\n\n  ${result.line}\n`);
     process.exitCode = 1;
     return;

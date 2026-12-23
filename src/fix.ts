@@ -1,5 +1,5 @@
 import { type Edit, type FileFix, Layout, applyEdits, without } from './edit.ts';
-import type { Durations } from './estimate.ts';
+import { type Durations, history } from './estimate.ts';
 import { normaliseOn, startsOnBranches } from './triggers.ts';
 import type { Repo, Workflow } from './workflow.ts';
 
@@ -12,8 +12,10 @@ const GROUP =
 const PUSH_TYPES = ['opened', 'synchronize', 'reopened', 'ready_for_review', 'converted_to_draft'];
 
 /** Twice the longest run we have seen, within reason. Without history, the fallback. */
-function timeoutFor(wf: string, id: string, name: string, durations: Durations, fallback: number): number {
-  const seen = durations[`${wf}::${name}`] ?? durations[`${wf}::${id}`];
+function timeoutFor(wf: Workflow, id: string, durations: Durations, fallback: number): number {
+  const name = wf.jobs[id]?.name;
+  const called = normaliseOn(wf.on).workflow_call !== undefined;
+  const seen = history(durations, called ? undefined : wf.path, [typeof name === 'string' ? name : id]);
   return seen ? Math.min(360, Math.max(10, Math.ceil((seen.longest * 2) / 5) * 5)) : fallback;
 }
 
@@ -60,7 +62,7 @@ export function fixWorkflow(wf: Workflow, durations: Durations = {}, fallbackTim
       notes.push(`job "${id}" is written on one line, so add timeout-minutes by hand`);
       continue;
     }
-    const minutes = timeoutFor(path, id, typeof job.name === 'string' ? job.name : id, durations, fallbackTimeout);
+    const minutes = timeoutFor(wf, id, durations, fallbackTimeout);
     edits.push({
       line: runsOn.endLine + 1,
       added: [`${runsOn.indent}timeout-minutes: ${minutes}`],

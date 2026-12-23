@@ -43,8 +43,10 @@ jobs:
         run: git diff --exit-code dist
 
   # Blow the fuse on purpose, on GitHub itself, and check that it really stops.
+  # Only on pull requests, because pushes to the default branch have no hourly limit.
   blown:
     needs: fuse
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-slim
     timeout-minutes: 3
     permissions:

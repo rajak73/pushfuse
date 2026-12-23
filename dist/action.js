@@ -7563,13 +7563,15 @@ var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ??
 var HOUR = 36e5;
 async function gate(gh, input2) {
   const now = input2.now ?? Date.now();
+  const onDefault = input2.branch === input2.defaultBranch;
+  const limits = onDefault ? { ...input2.limits, pushesPerHour: Infinity, usdPerBranchPerDay: Infinity } : input2.limits;
   const runs = await gh.runsSince(new Date(now - 24 * HOUR));
   const mine = `${input2.headRepository}:${input2.branch}`.toLowerCase();
   const onBranch = runs.filter((r) => branchKey(r).toLowerCase() === mine);
   const shas = new Set(onBranch.filter((r) => Date.parse(r.created_at) > now - HOUR).map((r) => r.head_sha));
   shas.add(input2.sha);
   const usage = { branchPushesLastHour: shas.size, branchUsd: 0, repoUsd: 0 };
-  const check = () => overLimit(usage, input2.limits);
+  const check = () => overLimit(usage, limits);
   let reason = check();
   const ordered = [...onBranch, ...runs.filter((r) => !onBranch.includes(r))];
   for (let i = 0; i < ordered.length && !reason; i += 10) {
@@ -7582,7 +7584,7 @@ async function gate(gh, input2) {
     });
     reason = check();
   }
-  return { usage, reason };
+  return { usage, reason, limits };
 }
 
 // src/action.ts
@@ -7596,14 +7598,14 @@ function limit(name, fallback) {
   if (!(n >= 0)) throw new ConfigError(`${name} should be a number, 0 or more`);
   return n;
 }
-function finish(result, limits, publicRepo, note = "") {
-  const { usage, reason } = result;
+function finish(result, publicRepo, note = "") {
+  const { usage, reason, limits } = result;
   const rows = [
     "| | Used | Limit |",
     "|---|---:|---:|",
-    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${limits.pushesPerHour} |`,
+    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${Number.isFinite(limits.pushesPerHour) ? limits.pushesPerHour : "none"} |`,
     ...publicRepo ? [] : [
-      `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${usd(limits.usdPerBranchPerDay)} |`,
+      `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${Number.isFinite(limits.usdPerBranchPerDay) ? usd(limits.usdPerBranchPerDay) : "none"} |`,
       `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`
     ]
   ];
@@ -7639,15 +7641,17 @@ async function main() {
     headRepository: pr?.head.repo?.full_name ?? slug,
     sha: pr?.head.sha ?? env.GITHUB_SHA,
     limits,
+    // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
+    defaultBranch: pr ? void 0 : event.repository?.default_branch,
     publicRepo
   });
   const label = input("override-label");
   if (result.reason && label && pr && (await gh.labels(pr.number)).includes(label)) {
     console.log(`::warning title=pushfuse::${escape(`Over the limit (${result.reason}), but the "${label}" label lets it through.`)}`);
-    finish({ usage: result.usage }, limits, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
+    finish({ usage: result.usage, limits: result.limits }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
     return;
   }
-  finish(result, limits, publicRepo);
+  finish(result, publicRepo);
   if (result.reason) {
     const help = label && pr ? ` To run it anyway, add the "${label}" label and re-run this job.` : "";
     console.log(`::error title=Fuse blown::${escape(`Stopped because ${result.reason}.${help}`)}`);

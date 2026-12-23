@@ -12,6 +12,7 @@ export interface GateInput {
   /** Commit this run was started for. */
   sha: string;
   limits: Config['limits'];
+  defaultBranch?: string;
   publicRepo: boolean;
   now?: number;
 }
@@ -19,6 +20,8 @@ export interface GateInput {
 export interface GateResult {
   usage: Usage;
   reason?: string;
+  /** The limits that applied, which are fewer on the default branch. */
+  limits: Config['limits'];
 }
 
 /**
@@ -27,6 +30,9 @@ export interface GateResult {
  */
 export async function gate(gh: GitHub, input: GateInput): Promise<GateResult> {
   const now = input.now ?? Date.now();
+  // A busy team merges to the default branch all day, so only the limit for the whole repository counts there.
+  const onDefault = input.branch === input.defaultBranch;
+  const limits = onDefault ? { ...input.limits, pushesPerHour: Infinity, usdPerBranchPerDay: Infinity } : input.limits;
   const runs = await gh.runsSince(new Date(now - 24 * HOUR));
   const mine = `${input.headRepository}:${input.branch}`.toLowerCase();
   const onBranch = runs.filter((r) => branchKey(r).toLowerCase() === mine);
@@ -34,7 +40,7 @@ export async function gate(gh: GitHub, input: GateInput): Promise<GateResult> {
   const shas = new Set(onBranch.filter((r) => Date.parse(r.created_at) > now - HOUR).map((r) => r.head_sha));
   shas.add(input.sha);
   const usage: Usage = { branchPushesLastHour: shas.size, branchUsd: 0, repoUsd: 0 };
-  const check = (): string | undefined => overLimit(usage, input.limits);
+  const check = (): string | undefined => overLimit(usage, limits);
 
   let reason = check();
   const ordered = [...onBranch, ...runs.filter((r) => !onBranch.includes(r))];
@@ -48,5 +54,5 @@ export async function gate(gh: GitHub, input: GateInput): Promise<GateResult> {
     });
     reason = check();
   }
-  return { usage, reason };
+  return { usage, reason, limits };
 }

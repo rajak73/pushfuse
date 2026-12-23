@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import type { Durations } from './estimate.ts';
+import { type Durations, plainName } from './estimate.ts';
 import { billedMinutes, priceRunner } from './pricing.ts';
 
 export interface Run {
@@ -159,7 +159,7 @@ export function learnDurations(runs: { run: Run; jobs: Job[] }[]): Durations {
     for (const j of jobs) {
       if (!j.started_at || !j.completed_at || (j.conclusion !== 'success' && j.conclusion !== 'failure')) continue;
       const minutes = Math.max(0, minutesBetween(j.started_at, Date.parse(j.completed_at)));
-      const key = `${run.path.split('@')[0]}::${j.name.replace(/ \([^()]*\)$/, '')}`;
+      const key = `${run.path.split('@')[0]}::${plainName(j.name)}`;
       const d = (out[key] ??= { average: 0, longest: 0, runs: 0 });
       d.average = (d.average * d.runs + minutes) / (d.runs + 1);
       d.longest = Math.max(d.longest, minutes);

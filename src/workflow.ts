@@ -21,8 +21,10 @@ export interface Workflow {
 export interface JobRun {
   workflow: string;
   jobId: string;
-  /** Job name as GitHub shows it, without the matrix part. */
-  jobName: string;
+  /** Path of the workflow that the push started, which differs for reusable workflows. */
+  startedBy: string;
+  /** Name as GitHub shows it, such as "call / test". Expressions are left as they are written. */
+  fullName: string;
   event: EventName;
   runner: Runner;
   /** Minutes after which GitHub stops the job. */
@@ -186,7 +188,7 @@ function runnerLabels(raw: unknown, ctx: Context): string[] {
   });
 }
 
-function expandJobs(wf: Workflow, event: EventName, ctx: Context, repo: Repo, cancelled: boolean, maybeCaller: boolean, depth: number): JobRun[] {
+function expandJobs(wf: Workflow, event: EventName, ctx: Context, repo: Repo, cancelled: boolean, maybeCaller: boolean, parents: { path: string; names: string[] }): JobRun[] {
   const wfCancelled = cancelled || cancelsOldRuns(wf.concurrency, ctx);
   const skipped = new Set<string>();
   const out: JobRun[] = [];
@@ -211,20 +213,20 @@ function expandJobs(wf: Workflow, event: EventName, ctx: Context, repo: Repo, ca
       const jobCtx: Context = { ...ctx };
       flatten('matrix', combo, jobCtx);
       const stopped = wfCancelled || cancelsOldRuns(job.concurrency, jobCtx);
-      const title = typeof job.name === 'string' && !job.name.includes('${{') ? job.name : jobId;
+      const names = [...parents.names, typeof job.name === 'string' ? job.name : jobId];
       const maybe = maybeCaller || condition(job.if, jobCtx) === UNKNOWN;
       if (condition(job.if, jobCtx) === false) continue;
-      const common = { workflow: wf.path, jobId, jobName: title, event, cancelledByNewerPush: stopped, maybe };
+      const common = { workflow: wf.path, startedBy: parents.path, jobId, fullName: names.join(' / '), event, cancelledByNewerPush: stopped, maybe };
 
       if (typeof job.uses === 'string') {
         const local = /^[.$]\/(\.github\/workflows\/[^@]+)$/.exec(job.uses)?.[1];
         const target = local && repo.workflows.find((w) => w.path === posix.normalize(local));
-        if (target && depth < 10) {
+        if (target && names.length < 10) {
           const inner: Context = { ...jobCtx };
           const inputs = normaliseOn(target.on).workflow_call?.inputs;
           if (isDict(inputs)) for (const [k, v] of Object.entries(inputs)) if (isDict(v)) flatten(`inputs.${k.toLowerCase()}`, v.default, inner);
           if (isDict(job.with)) for (const [k, v] of Object.entries(job.with)) inner[`inputs.${k.toLowerCase()}`] = resolve(v, jobCtx);
-          out.push(...expandJobs(target, event, inner, repo, stopped, maybe, depth + 1));
+          out.push(...expandJobs(target, event, inner, repo, stopped, maybe, { path: parents.path, names }));
         } else {
           const runner = { ...priceRunner(['ubuntu-latest']), label: job.uses, guessed: true };
           out.push({ ...common, runner, timeout: runner.defaultTimeout, timeoutSet: false, external: true });
@@ -252,7 +254,7 @@ export function jobsForPush(repo: Repo, scenario: PushScenario, options: ExpandO
 
   for (let next = queue.shift(); next; next = queue.shift()) {
     const { wf, event } = next;
-    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, false, false, 0);
+    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, false, false, { path: wf.path, names: [] });
     out.push(...jobs);
     if (jobs.length === 0 || started.has(wf.name)) continue;
     started.add(wf.name);

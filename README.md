@@ -65,7 +65,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: rajak73/pushfuse@main
+      - uses: rajak73/pushfuse@v0
 
   test:
     needs: fuse                 # never starts when the fuse has blown

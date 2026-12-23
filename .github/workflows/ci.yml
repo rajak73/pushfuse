@@ -41,3 +41,25 @@ jobs:
       - run: npm run check
       - name: The committed build matches the source
         run: git diff --exit-code dist
+
+  # Blow the fuse on purpose, on GitHub itself, and check that it really stops.
+  blown:
+    needs: fuse
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+      - id: fuse
+        uses: ./
+        continue-on-error: true
+        with:
+          pushes-per-hour: 0
+          override-label: ''
+      - run: test "$OUTCOME" = failure && test "$BLOWN" = true
+        env:
+          OUTCOME: ${{ steps.fuse.outcome }}
+          BLOWN: ${{ steps.fuse.outputs.blown }}

@@ -85,6 +85,7 @@ const needGit = (): void => {
   if (!inGit()) throw new UserError('run this inside a git repository');
 };
 const ledger = (): Ledger => new Ledger(stateDir(cwd));
+const count = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
 const print = (s = ''): void => console.log(s);
 
 function runScan(): void {
@@ -258,15 +259,15 @@ async function runReport(): Promise<void> {
     return;
   }
   if (r.runs === 0) {
-    print(`No runs in ${slug} in the last ${days} days.`);
+    print(`No runs in ${slug} in the last ${count(days, 'day')}.`);
     return;
   }
-  print(`\n${bold(slug)}, last ${days} days: ${r.runs} runs, ${r.total.minutes} minutes, ${bold(usd(r.total.usd))}`);
+  print(`\n${bold(slug)}, last ${count(days, 'day')}: ${count(r.runs, 'run')}, ${count(r.total.minutes, 'minute')}, ${bold(usd(r.total.usd))}`);
   if (publicRepo) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
   if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold('pushfuse fix')} stops that.`);
   const section = (title: string, lines: Line[]): void => {
     print(`\n${bold(title)}`);
-    print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), `${l.runs} runs`, `${l.minutes} min`, usd(l.usd)])));
+    print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), count(l.runs, 'run'), `${l.minutes} min`, usd(l.usd)])));
   };
   section('By branch', r.branches);
   section('By workflow', r.workflows);

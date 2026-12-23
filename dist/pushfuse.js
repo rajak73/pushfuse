@@ -605,8 +605,8 @@ var require_Node = __commonJS({
         };
         const res = toJS.toJS(this, "", ctx);
         if (typeof onAnchor === "function")
-          for (const { count, res: res2 } of ctx.anchors.values())
-            onAnchor(res2, count);
+          for (const { count: count2, res: res2 } of ctx.anchors.values())
+            onAnchor(res2, count2);
         return typeof reviver === "function" ? applyReviver.applyReviver(reviver, { "": res }, "", res) : res;
       }
     };
@@ -714,13 +714,13 @@ var require_Alias = __commonJS({
         const anchor = anchors2 && source && anchors2.get(source);
         return anchor ? anchor.count * anchor.aliasCount : 0;
       } else if (identity.isCollection(node)) {
-        let count = 0;
+        let count2 = 0;
         for (const item of node.items) {
           const c = getAliasCount(doc, item, anchors2);
-          if (c > count)
-            count = c;
+          if (c > count2)
+            count2 = c;
         }
-        return count;
+        return count2;
       } else if (identity.isPair(node)) {
         const kc = getAliasCount(doc, node.key, anchors2);
         const vc = getAliasCount(doc, node.value, anchors2);
@@ -3673,8 +3673,8 @@ var require_Document = __commonJS({
         };
         const res = toJS.toJS(this.contents, jsonArg ?? "", ctx);
         if (typeof onAnchor === "function")
-          for (const { count, res: res2 } of ctx.anchors.values())
-            onAnchor(res2, count);
+          for (const { count: count2, res: res2 } of ctx.anchors.values())
+            onAnchor(res2, count2);
         return typeof reviver === "function" ? applyReviver.applyReviver(reviver, { "": res }, "", res) : res;
       }
       /**
@@ -3751,12 +3751,12 @@ var require_errors = __commonJS({
         lineStr = prev + lineStr;
       }
       if (/[^ ]/.test(lineStr)) {
-        let count = 1;
+        let count2 = 1;
         const end = error.linePos[1];
         if (end?.line === line && end.col > col) {
-          count = Math.max(1, Math.min(end.col - col, 80 - ci));
+          count2 = Math.max(1, Math.min(end.col - col, 80 - ci));
         }
-        const pointer = " ".repeat(ci) + "^".repeat(count);
+        const pointer = " ".repeat(ci) + "^".repeat(count2);
         error.message += `:
 
 ${lineStr}
@@ -7718,7 +7718,7 @@ function eventsFor(on, s) {
 }
 function runsPerDay(cron) {
   const [minute, hour] = cron.trim().split(/\s+/);
-  const count = (field, size) => {
+  const count2 = (field, size) => {
     const hits = /* @__PURE__ */ new Set();
     for (const part of (field ?? "*").split(",")) {
       const [range = "*", step] = part.split("/");
@@ -7728,7 +7728,7 @@ function runsPerDay(cron) {
     }
     return hits.size;
   };
-  return count(minute, 60) * count(hour, 24);
+  return count2(minute, 60) * count2(hour, 24);
 }
 
 // src/workflow.ts
@@ -8582,6 +8582,7 @@ var needGit = () => {
   if (!inGit()) throw new UserError("run this inside a git repository");
 };
 var ledger = () => new Ledger(stateDir(cwd));
+var count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 var print = (s = "") => console.log(s);
 function runScan() {
   const root = repoRoot(cwd);
@@ -8746,17 +8747,17 @@ async function runReport() {
     return;
   }
   if (r.runs === 0) {
-    print(`No runs in ${slug} in the last ${days} days.`);
+    print(`No runs in ${slug} in the last ${count(days, "day")}.`);
     return;
   }
   print(`
-${bold(slug)}, last ${days} days: ${r.runs} runs, ${r.total.minutes} minutes, ${bold(usd(r.total.usd))}`);
+${bold(slug)}, last ${count(days, "day")}: ${count(r.runs, "run")}, ${count(r.total.minutes, "minute")}, ${bold(usd(r.total.usd))}`);
   if (publicRepo) print(dim("This repository is public, so standard runners are free. The dollars show what a private one would pay."));
   if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold("pushfuse fix")} stops that.`);
   const section = (title, lines) => {
     print(`
 ${bold(title)}`);
-    print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), `${l.runs} runs`, `${l.minutes} min`, usd(l.usd)])));
+    print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), count(l.runs, "run"), `${l.minutes} min`, usd(l.usd)])));
   };
   section("By branch", r.branches);
   section("By workflow", r.workflows);

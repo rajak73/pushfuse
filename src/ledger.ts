@@ -4,6 +4,7 @@ import type { Durations } from './estimate.ts';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+export const TAGS = '(tags)';
 const KEEP = 7 * DAY;
 const STALE_LOCK = 10_000;
 
@@ -11,7 +12,10 @@ export interface PushEntry {
   type: 'push';
   /** Milliseconds since 1970. */
   at: number;
+  /** Branch name. Every tag counts under one name, TAGS. */
   branch: string;
+  /** The full ref, which tells two tags on one commit apart. */
+  ref: string;
   sha: string;
   usd: number;
   jobs: number;

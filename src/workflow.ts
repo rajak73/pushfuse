@@ -148,9 +148,9 @@ function contextFor(event: EventName, s: PushScenario, o: ExpandOptions): Contex
   const ctx: Context = {
     'github.workflow': 'workflow',
     'github.event_name': event,
-    'github.ref': onPr ? 'refs/pull/1/merge' : `refs/heads/${branch}`,
-    'github.ref_name': onPr ? '1/merge' : branch,
-    'github.ref_type': 'branch',
+    'github.ref': onPr ? 'refs/pull/1/merge' : s.tag !== undefined && !onDefault ? `refs/tags/${s.tag}` : `refs/heads/${branch}`,
+    'github.ref_name': onPr ? '1/merge' : s.tag !== undefined && !onDefault ? s.tag : branch,
+    'github.ref_type': s.tag !== undefined && !onDefault ? 'tag' : 'branch',
     'github.event.repository.default_branch': s.defaultBranch,
     'github.event.repository.private': !o.publicRepo,
     'github.event.repository.fork': false,

@@ -2690,8 +2690,8 @@ ${cn.comment}` : item.comment;
     }
     function createPairs(schema, iterable, ctx) {
       const { replacer } = ctx;
-      const pairs3 = new YAMLSeq.YAMLSeq(schema);
-      pairs3.tag = "tag:yaml.org,2002:pairs";
+      const pairs2 = new YAMLSeq.YAMLSeq(schema);
+      pairs2.tag = "tag:yaml.org,2002:pairs";
       let i = 0;
       if (iterable && Symbol.iterator in Object(iterable))
         for (let it of iterable) {
@@ -2715,11 +2715,11 @@ ${cn.comment}` : item.comment;
           } else {
             key = it;
           }
-          pairs3.items.push(Pair.createPair(key, value, ctx));
+          pairs2.items.push(Pair.createPair(key, value, ctx));
         }
-      return pairs3;
+      return pairs2;
     }
-    var pairs2 = {
+    var pairs = {
       collection: "seq",
       default: false,
       tag: "tag:yaml.org,2002:pairs",
@@ -2727,7 +2727,7 @@ ${cn.comment}` : item.comment;
       createNode: createPairs
     };
     exports.createPairs = createPairs;
-    exports.pairs = pairs2;
+    exports.pairs = pairs;
     exports.resolvePairs = resolvePairs;
   }
 });
@@ -2740,7 +2740,7 @@ var require_omap = __commonJS({
     var toJS = require_toJS();
     var YAMLMap = require_YAMLMap();
     var YAMLSeq = require_YAMLSeq();
-    var pairs2 = require_pairs();
+    var pairs = require_pairs();
     var YAMLOMap = class _YAMLOMap extends YAMLSeq.YAMLSeq {
       constructor() {
         super();
@@ -2776,7 +2776,7 @@ var require_omap = __commonJS({
         return map;
       }
       static from(schema, iterable, ctx) {
-        const pairs$1 = pairs2.createPairs(schema, iterable, ctx);
+        const pairs$1 = pairs.createPairs(schema, iterable, ctx);
         const omap2 = new this();
         omap2.items = pairs$1.items;
         return omap2;
@@ -2790,7 +2790,7 @@ var require_omap = __commonJS({
       default: false,
       tag: "tag:yaml.org,2002:omap",
       resolve(seq, onError) {
-        const pairs$1 = pairs2.resolvePairs(seq, onError);
+        const pairs$1 = pairs.resolvePairs(seq, onError);
         const seenKeys = [];
         for (const { key } of pairs$1.items) {
           if (identity.isScalar(key)) {
@@ -3161,7 +3161,7 @@ var require_schema3 = __commonJS({
     var int = require_int2();
     var merge = require_merge();
     var omap = require_omap();
-    var pairs2 = require_pairs();
+    var pairs = require_pairs();
     var set = require_set();
     var timestamp = require_timestamp();
     var schema = [
@@ -3181,7 +3181,7 @@ var require_schema3 = __commonJS({
       binary.binary,
       merge.merge,
       omap.omap,
-      pairs2.pairs,
+      pairs.pairs,
       set.set,
       timestamp.intTime,
       timestamp.floatTime,
@@ -3207,7 +3207,7 @@ var require_tags = __commonJS({
     var binary = require_binary();
     var merge = require_merge();
     var omap = require_omap();
-    var pairs2 = require_pairs();
+    var pairs = require_pairs();
     var schema$2 = require_schema3();
     var set = require_set();
     var timestamp = require_timestamp();
@@ -3233,7 +3233,7 @@ var require_tags = __commonJS({
       merge: merge.merge,
       null: _null.nullTag,
       omap: omap.omap,
-      pairs: pairs2.pairs,
+      pairs: pairs.pairs,
       seq: seq.seq,
       set: set.set,
       timestamp: timestamp.timestamp
@@ -3242,7 +3242,7 @@ var require_tags = __commonJS({
       "tag:yaml.org,2002:binary": binary.binary,
       "tag:yaml.org,2002:merge": merge.merge,
       "tag:yaml.org,2002:omap": omap.omap,
-      "tag:yaml.org,2002:pairs": pairs2.pairs,
+      "tag:yaml.org,2002:pairs": pairs.pairs,
       "tag:yaml.org,2002:set": set.set,
       "tag:yaml.org,2002:timestamp": timestamp.timestamp
     };
@@ -7485,7 +7485,7 @@ function burstCost(jobs, pushes, gap, minutes, o) {
   return last + earlier * (pushes - 1);
 }
 
-// src/fix.ts
+// src/edit.ts
 var import_yaml3 = __toESM(require_dist(), 1);
 
 // src/workflow.ts
@@ -7697,10 +7697,23 @@ function branchAllows(filter, branch) {
   if (filter["branches-ignore"] !== void 0) return !matchesFilter(list(filter["branches-ignore"]), branch);
   return true;
 }
+function tagAllows(filter, tag) {
+  if (filter.tags !== void 0) return matchesFilter(list(filter.tags), tag);
+  if (filter["tags-ignore"] !== void 0) return !matchesFilter(list(filter["tags-ignore"]), tag);
+  return filter.branches === void 0 && filter["branches-ignore"] === void 0;
+}
+function startsOnBranches(on) {
+  const { push, pull_request: pr } = normaliseOn(on);
+  if (pr) return true;
+  if (!push) return false;
+  if (push.branches === void 0) return push["branches-ignore"] !== void 0 || push.tags === void 0 && push["tags-ignore"] === void 0;
+  return !list(push.branches).every((b) => b === "main" || b === "master");
+}
 function eventsFor(on, s) {
   const events = normaliseOn(on);
   const out = [];
   const push = events.push;
+  if (s.tag !== void 0) return push && tagAllows(push, s.tag) ? ["push"] : [];
   if (push) {
     const branchFilter = push.branches !== void 0 || push["branches-ignore"] !== void 0;
     const tagsOnly = !branchFilter && (push.tags !== void 0 || push["tags-ignore"] !== void 0);
@@ -7819,9 +7832,9 @@ function contextFor(event, s, o) {
   const ctx = {
     "github.workflow": "workflow",
     "github.event_name": event,
-    "github.ref": onPr ? "refs/pull/1/merge" : `refs/heads/${branch}`,
-    "github.ref_name": onPr ? "1/merge" : branch,
-    "github.ref_type": "branch",
+    "github.ref": onPr ? "refs/pull/1/merge" : s.tag !== void 0 && !onDefault ? `refs/tags/${s.tag}` : `refs/heads/${branch}`,
+    "github.ref_name": onPr ? "1/merge" : s.tag !== void 0 && !onDefault ? s.tag : branch,
+    "github.ref_type": s.tag !== void 0 && !onDefault ? "tag" : "branch",
     "github.event.repository.default_branch": s.defaultBranch,
     "github.event.repository.private": !o.publicRepo,
     "github.event.repository.fork": false,
@@ -7930,39 +7943,84 @@ function jobsForPush(repo, scenario, options = {}) {
   return out;
 }
 
+// src/edit.ts
+var keyOf = (p) => (0, import_yaml3.isScalar)(p.key) ? String(p.key.value) : "";
+var find = (map, key) => map.items.find((p) => keyOf(p) === key);
+var Layout = class {
+  lines;
+  jobs = [];
+  /** Line of the `jobs:` key, or 0 when the file is not laid out in blocks. */
+  jobsLine = 0;
+  jobIndent = 2;
+  text;
+  constructor(text) {
+    this.text = text;
+    this.lines = text.split("\n");
+    const root = (0, import_yaml3.parseDocument)(text, { logLevel: "silent" }).contents;
+    if (!(0, import_yaml3.isMap)(root) || root.flow) return;
+    const jobs = find(root, "jobs");
+    if (!jobs?.key.range || !(0, import_yaml3.isMap)(jobs.value) || jobs.value.flow) return;
+    this.jobsLine = this.lineOf(jobs.key.range[0]);
+    const first = jobs.value.items[0]?.key.range?.[0];
+    if (first !== void 0) this.jobIndent = this.columnOf(first);
+    for (const pair of jobs.value.items) {
+      this.jobs.push({ id: keyOf(pair), map: (0, import_yaml3.isMap)(pair.value) && !pair.value.flow ? pair.value : void 0 });
+    }
+  }
+  lineOf(offset) {
+    return this.text.slice(0, offset).split("\n").length;
+  }
+  columnOf(offset) {
+    return offset - (this.text.lastIndexOf("\n", offset - 1) + 1);
+  }
+  /** Line and indent of a key inside a job. */
+  keyAt(map, key) {
+    const pair = find(map, key);
+    const start = pair?.key.range?.[0];
+    const end = pair?.value?.range?.[1];
+    if (start === void 0 || end === void 0) return void 0;
+    return { line: this.lineOf(start), indent: " ".repeat(this.columnOf(start)), endLine: this.lineOf(Math.max(end - 1, start)) };
+  }
+};
+function applyEdits(wf, edits, undo) {
+  const crlf = wf.text.includes("\r\n");
+  const out = wf.text.split("\n");
+  if (crlf && out.at(-1) !== "" && edits.some((e) => e.line > out.length)) out[out.length - 1] += "\r";
+  for (const e of [...edits].sort((a, b) => b.line - a.line)) {
+    out.splice(e.line - 1, 0, ...e.added.map((l) => crlf ? `${l}\r` : l));
+  }
+  const text = out.join("\n");
+  const after = parseWorkflow(wf.path, text);
+  const undone = Object.entries(after.jobs).flatMap(([id, job]) => {
+    const old = undo(id, job);
+    return old ? [[id, old]] : [];
+  });
+  if (JSON.stringify([wf.name, wf.on, Object.entries(wf.jobs)]) !== JSON.stringify([after.name, after.on, undone])) {
+    throw new Error(`could not edit ${wf.path} safely, so it was left alone`);
+  }
+  return text;
+}
+var without = (job, key) => Object.fromEntries(Object.entries(job).filter(([k]) => k !== key));
+
 // src/fix.ts
 var GROUP = "${{ github.workflow }}-${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.run_id || github.ref }}";
 var PUSH_TYPES = ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"];
-var pairs = (map) => map.items;
-var keyOf = (p) => (0, import_yaml3.isScalar)(p.key) ? String(p.key.value) : "";
-var find = (map, key) => pairs(map).find((p) => keyOf(p) === key);
 function timeoutFor(wf, id, name2, durations, fallback) {
   const seen = durations[`${wf}::${name2}`] ?? durations[`${wf}::${id}`];
   return seen ? Math.min(360, Math.max(10, Math.ceil(seen.longest * 2 / 5) * 5)) : fallback;
 }
 function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
   const { text, path } = wf;
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const doc = (0, import_yaml3.parseDocument)(text, { logLevel: "silent" });
-  const root = doc.contents;
+  const layout = new Layout(text);
   const edits = [];
   const notes = [];
   const none = { path, text, edits: [], notes };
-  if (!(0, import_yaml3.isMap)(root) || root.flow) return none;
-  const lineAt = (offset) => text.slice(0, offset).split("\n").length;
-  const columnAt = (offset) => offset - (text.lastIndexOf("\n", offset - 1) + 1);
-  const lines = text.split("\n");
-  const jobsPair = find(root, "jobs");
-  if (!jobsPair || !(0, import_yaml3.isMap)(jobsPair.value) || !jobsPair.key.range) return none;
+  if (!layout.jobsLine) return none;
   const events = normaliseOn(wf.on);
-  const pushBranches = events.push?.branches;
-  const mainOnly = Array.isArray(pushBranches) && pushBranches.every((b) => b === "main" || b === "master");
-  const tagsOnly = events.push?.tags !== void 0 && pushBranches === void 0;
-  const runsOnBranches = events.pull_request !== void 0 || events.push !== void 0 && !mainOnly && !tagsOnly;
   const types = events.pull_request?.types;
   const otherTypes = Array.isArray(types) && types.some((t) => !PUSH_TYPES.includes(String(t)));
   const jobs = Object.values(wf.jobs);
-  if (wf.concurrency === void 0 && runsOnBranches && !jobs.some((j) => j.concurrency !== void 0)) {
+  if (wf.concurrency === void 0 && startsOnBranches(wf.on) && !jobs.some((j) => j.concurrency !== void 0)) {
     if (events.workflow_call !== void 0) {
       notes.push("other workflows call this one, so add a concurrency group to the callers instead");
     } else if (otherTypes) {
@@ -7970,8 +8028,8 @@ function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
     } else if (jobs.some((j) => j.environment !== void 0)) {
       notes.push("it deploys to an environment, so decide yourself whether a new push may cancel a running deploy");
     } else {
-      let at = lineAt(jobsPair.key.range[0]);
-      while (at > 1 && /^#/.test(lines[at - 2])) at--;
+      let at = layout.jobsLine;
+      while (at > 1 && layout.lines[at - 2].startsWith("#")) at--;
       edits.push({
         line: at,
         added: ["concurrency:", `  group: ${GROUP}`, "  cancel-in-progress: true", ""],
@@ -7979,41 +8037,28 @@ function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
       });
     }
   }
-  for (const pair of pairs(jobsPair.value)) {
-    const job = pair.value;
-    const id = keyOf(pair);
-    if (!(0, import_yaml3.isMap)(job) || find(job, "uses") || find(job, "timeout-minutes")) continue;
-    const runsOn = find(job, "runs-on");
-    const end = runsOn?.value?.range?.[1];
-    if (!runsOn?.key.range || end === void 0 || job.flow) {
+  for (const { id, map } of layout.jobs) {
+    const job = wf.jobs[id];
+    if (!job || job.uses !== void 0 || job["timeout-minutes"] !== void 0) continue;
+    const runsOn = map && layout.keyAt(map, "runs-on");
+    if (!runsOn) {
       notes.push(`job "${id}" is written on one line, so add timeout-minutes by hand`);
       continue;
     }
-    const name2 = typeof wf.jobs[id]?.name === "string" ? wf.jobs[id].name : id;
-    const minutes = timeoutFor(path, id, name2, durations, fallbackTimeout);
+    const minutes = timeoutFor(path, id, typeof job.name === "string" ? job.name : id, durations, fallbackTimeout);
     edits.push({
-      line: lineAt(Math.max(end - 1, runsOn.key.range[0])) + 1,
-      added: [`${" ".repeat(columnAt(runsOn.key.range[0]))}timeout-minutes: ${minutes}`],
+      line: runsOn.endLine + 1,
+      added: [`${runsOn.indent}timeout-minutes: ${minutes}`],
       why: `job "${id}" could run for 6 hours`
     });
   }
   if (edits.length === 0) return none;
-  const out = [...lines];
-  if (out.at(-1) !== "" && edits.some((e) => e.line > lines.length)) out[out.length - 1] += eol === "\r\n" ? "\r" : "";
-  for (const e of [...edits].sort((a, b) => b.line - a.line)) {
-    out.splice(e.line - 1, 0, ...e.added.map((l) => eol === "\r\n" ? `${l}\r` : l));
-  }
-  const fixed = out.join("\n");
-  assertOnlyAdded(wf, parseWorkflow(path, fixed));
+  const fixed = applyEdits(
+    wf,
+    edits,
+    (id, job) => wf.jobs[id]?.["timeout-minutes"] === void 0 ? without(job, "timeout-minutes") : job
+  );
   return { path, text: fixed, edits, notes };
-}
-function assertOnlyAdded(before, after) {
-  const strip = (w) => JSON.stringify([
-    w.name,
-    w.on,
-    Object.entries(w.jobs).map(([id, j]) => [id, before.jobs[id]?.["timeout-minutes"] === void 0 ? { ...j, "timeout-minutes": void 0 } : j])
-  ]);
-  if (strip(before) !== strip(after)) throw new Error(`could not edit ${before.path} safely, so it was left alone`);
 }
 var fixRepo = (repo, durations, timeout) => repo.workflows.map((wf) => fixWorkflow(wf, durations, timeout));
 
@@ -8168,6 +8213,66 @@ function learnDurations(runs) {
   return out;
 }
 
+// src/guard.ts
+var ACTION = "rajak73/pushfuse";
+var JOB = "fuse";
+var usesPushfuse = (wf) => Object.values(wf.jobs).some(
+  (j) => Array.isArray(j.steps) && j.steps.some((s) => String(s?.uses ?? "").startsWith(`${ACTION}@`))
+);
+function guardWorkflow(wf) {
+  const { path, text } = wf;
+  const notes = [];
+  const none = { path, text, edits: [], notes };
+  if (!startsOnBranches(wf.on) || usesPushfuse(wf)) return none;
+  if (normaliseOn(wf.on).workflow_call !== void 0) {
+    notes.push("other workflows call this one, so put the fuse in the callers");
+    return none;
+  }
+  const layout = new Layout(text);
+  if (!layout.jobsLine || JOB in wf.jobs) {
+    notes.push(layout.jobsLine ? `it already has a job named "${JOB}", so add pushfuse by hand` : "it is written on one line, so add pushfuse by hand");
+    return none;
+  }
+  const edits = [];
+  const waiting = /* @__PURE__ */ new Set();
+  for (const { id, map } of layout.jobs) {
+    const job = wf.jobs[id];
+    if (!job) continue;
+    if (/(always|cancelled|failure)\s*\(/.test(String(job.if ?? ""))) {
+      notes.push(`job "${id}" runs even when an earlier job fails, so a blown fuse does not stop it`);
+    }
+    if (job.needs !== void 0) continue;
+    const anchor = map && (layout.keyAt(map, "runs-on") ?? layout.keyAt(map, "uses"));
+    if (!anchor) {
+      notes.push(`job "${id}" is written on one line, so add "needs: ${JOB}" by hand`);
+      continue;
+    }
+    waiting.add(id);
+    edits.push({ line: anchor.line, added: [`${anchor.indent}needs: ${JOB}`], why: `job "${id}" waits for the fuse` });
+  }
+  if (edits.length === 0) return none;
+  const outer = " ".repeat(layout.jobIndent);
+  const inner = [
+    `${JOB}:`,
+    "  runs-on: ubuntu-slim",
+    "  timeout-minutes: 3",
+    "  permissions:",
+    "    actions: read",
+    "    contents: read",
+    "    pull-requests: read",
+    "  steps:",
+    `    - uses: ${ACTION}@main`
+  ];
+  edits.unshift({
+    line: layout.jobsLine + 1,
+    added: [...inner.map((l) => outer + l), ""],
+    why: "checks the limits first, for $0.002 a run"
+  });
+  const guarded = applyEdits(wf, edits, (id, job) => id === JOB ? void 0 : waiting.has(id) ? without(job, "needs") : job);
+  return { path, text: guarded, edits, notes };
+}
+var guardRepo = (repo) => repo.workflows.map(guardWorkflow);
+
 // src/hook.ts
 import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { dirname, join as join4, resolve as resolve3 } from "node:path";
@@ -8177,6 +8282,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync as readFileSyn
 import { join as join3 } from "node:path";
 var HOUR = 36e5;
 var DAY = 24 * HOUR;
+var TAGS = "(tags)";
 var KEEP = 7 * DAY;
 var STALE_LOCK = 1e4;
 var Ledger = class {
@@ -8308,13 +8414,15 @@ function disarm(cwd2) {
   rmSync2(path);
   return true;
 }
+var MAX_TAGS = 3;
 function parseRefs(stdin) {
-  return stdin.split("\n").flatMap((line) => {
-    const [, localSha, remoteRef, remoteSha] = line.trim().split(/\s+/);
-    if (!localSha || !remoteRef || !remoteSha || ZERO.test(localSha)) return [];
-    const branch = /^refs\/heads\/(.+)$/.exec(remoteRef)?.[1];
-    return branch ? [{ localSha, branch, remoteSha }] : [];
+  const refs = stdin.split("\n").flatMap((line) => {
+    const [, localSha, ref, remoteSha] = line.trim().split(/\s+/);
+    if (!localSha || !ref || !remoteSha || ZERO.test(localSha)) return [];
+    const [, kind, name2] = /^refs\/(heads|tags)\/(.+)$/.exec(ref) ?? [];
+    return name2 ? [{ localSha, ref, [kind === "tags" ? "tag" : "branch"]: name2, remoteSha }] : [];
   });
+  return refs.filter((r) => r.tag !== void 0).length > MAX_TAGS ? refs.filter((r) => r.tag === void 0) : refs;
 }
 function changedFiles(cwd2, range) {
   const out = tryGit(cwd2, "diff", "--name-only", range);
@@ -8333,14 +8441,15 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
   const durations = ledger2.durations();
   const cost = { publicRepo: config.publicRepo, assumeMinutes: config.assumeMinutes, durations };
   const planned = refs.map((ref) => {
-    const entry = { type: "push", at: now, branch: ref.branch, sha: ref.localSha, by: agent ?? "person" };
+    const entry = { type: "push", at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? "person" };
     if (SKIP_CI.test(tryGit(cwd2, "log", "-1", "--format=%B", ref.localSha) ?? "")) return { ...entry, usd: 0, jobs: 0 };
     const jobs = jobsForPush(
       repo,
       {
-        branch: ref.branch,
+        branch: ref.branch ?? base,
+        tag: ref.tag,
         defaultBranch: base,
-        pullRequest: ref.branch !== base,
+        pullRequest: ref.tag === void 0 && ref.branch !== base,
         files: ZERO.test(ref.remoteSha) ? void 0 : changedFiles(cwd2, `${ref.remoteSha}..${ref.localSha}`),
         prFiles: changedFiles(cwd2, `${remote}/${base}...${ref.localSha}`)
       },
@@ -8350,11 +8459,11 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
   });
   return ledger2.locked(() => {
     const past = ledger2.recent(now);
-    const counted = planned.filter((p) => p.jobs > 0 && !past.some((e) => e.sha === p.sha && e.branch === p.branch));
+    const counted = planned.filter((p) => p.jobs > 0 && !past.some((e) => e.sha === p.sha && e.ref === p.ref));
     const spent = past.reduce((s, e) => s + e.usd, 0);
     let repoUsd = spent;
-    for (const p of counted) {
-      const branch = past.filter((e) => e.branch === p.branch);
+    for (const [i, p] of counted.entries()) {
+      const branch = [...past, ...counted.slice(0, i)].filter((e) => e.branch === p.branch);
       repoUsd += p.usd;
       const reason = overLimit(
         {
@@ -8375,7 +8484,7 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
 }
 function blownMessage(p, reason, agent) {
   return [
-    `pushfuse: push to "${p.branch}" stopped, because ${reason}.`,
+    `pushfuse: push to "${p.ref.replace(/^refs\/(heads|tags)\//, "")}" stopped, because ${reason}.`,
     `This push would start ${p.jobs} CI job${p.jobs === 1 ? "" : "s"}, about ${usd(p.usd)}.`,
     "",
     "What to do instead:",
@@ -8522,6 +8631,7 @@ var HELP = `${bold("pushfuse")}: a fuse for your CI bill
   ${bold("scan")}     What one push can cost, and what makes it expensive. Works offline.
   ${bold("fix")}      Add missing time limits and stop outdated runs. Shows the change first.
   ${bold("arm")}      Install a git hook that stops pushes once a limit is reached.
+  ${bold("guard")}    Put the same limit in front of your jobs on GitHub. Shows the change first.
   ${bold("disarm")}   Remove the hook.
   ${bold("status")}   What this clone has pushed in the last 24 hours.
   ${bold("reset")}    Start the count again after the fuse has blown.
@@ -8534,7 +8644,7 @@ Options
   --gap <minutes>     scan: time between two pushes (default 5)
   --max-usd <n>       scan: exit with 1 when the worst case for one push is higher
   --timeout <n>       fix: time limit for jobs we have no history for (default 30)
-  --write             fix: change the files
+  --write             fix, guard: change the files
   --repo <owner/name> report, stop: another repository (default: origin)
   --days <n>          report: how far back to look (default 7)
   --public            Price standard runners at $0, as GitHub does for public repositories
@@ -8643,10 +8753,20 @@ ${bold("What makes it expensive")}`);
   if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
 }
 function runFix() {
-  const root = repoRoot(cwd);
   const timeout = number("timeout", 30);
   if (timeout < 1) throw new UserError("--timeout should be at least 1");
-  const fixes = fixRepo(loadRepo(root), inGit() ? ledger().durations() : {}, timeout);
+  const fixes = fixRepo(loadRepo(repoRoot(cwd)), inGit() ? ledger().durations() : {}, timeout);
+  showEdits(fixes, "fix", "Nothing to fix.", "Check that no job needs longer than its new limit, then commit.");
+}
+function runGuard() {
+  showEdits(
+    guardRepo(loadRepo(repoRoot(cwd))),
+    "guard",
+    "Nothing to guard.",
+    `Commit it, then make "fuse" a required check, because GitHub lets skipped jobs through.`
+  );
+}
+function showEdits(fixes, command, nothing, next) {
   const changed = fixes.filter((f) => f.edits.length);
   for (const f of fixes) {
     if (!f.edits.length && !f.notes.length) continue;
@@ -8659,14 +8779,14 @@ function runFix() {
     print();
   }
   if (changed.length === 0) {
-    print("Nothing to fix.");
+    print(nothing);
     return;
   }
   const files = `${changed.length} file${changed.length === 1 ? "" : "s"}`;
   if (opt.write) {
-    for (const f of changed) writeFileSync3(join5(root, f.path), f.text);
-    print(green(`Changed ${files}.`) + " Check that no job needs longer than its new limit, then commit.");
-  } else print(`Run ${bold("pushfuse fix --write")} to change ${files}.`);
+    for (const f of changed) writeFileSync3(join5(repoRoot(cwd), f.path), f.text);
+    print(green(`Changed ${files}.`) + ` ${next}`);
+  } else print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
 }
 function runArm() {
   needGit();
@@ -8793,6 +8913,7 @@ var commands = {
   scan: runScan,
   fix: runFix,
   arm: runArm,
+  guard: runGuard,
   disarm: () => {
     needGit();
     print(disarm(cwd) ? "Disarmed. The hook is gone." : "There was no pushfuse hook to remove.");

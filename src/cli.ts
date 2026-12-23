@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, loadConfig } from './config.ts';
 import { isMeasured } from './estimate.ts';
+import type { FileFix } from './edit.ts';
 import { fixRepo } from './fix.ts';
 import { defaultBranch, originSlug, repoRoot, stateDir, tryGit } from './git.ts';
 import { GitHub, findToken, learnDurations } from './github.ts';
+import { guardRepo } from './guard.ts';
 import { arm, checkPush, detectAgent, disarm } from './hook.ts';
 import { Ledger, withinHour } from './ledger.ts';
 import { usd } from './limits.ts';
@@ -22,6 +24,7 @@ const HELP = `${bold('pushfuse')}: a fuse for your CI bill
   ${bold('scan')}     What one push can cost, and what makes it expensive. Works offline.
   ${bold('fix')}      Add missing time limits and stop outdated runs. Shows the change first.
   ${bold('arm')}      Install a git hook that stops pushes once a limit is reached.
+  ${bold('guard')}    Put the same limit in front of your jobs on GitHub. Shows the change first.
   ${bold('disarm')}   Remove the hook.
   ${bold('status')}   What this clone has pushed in the last 24 hours.
   ${bold('reset')}    Start the count again after the fuse has blown.
@@ -34,7 +37,7 @@ Options
   --gap <minutes>     scan: time between two pushes (default 5)
   --max-usd <n>       scan: exit with 1 when the worst case for one push is higher
   --timeout <n>       fix: time limit for jobs we have no history for (default 30)
-  --write             fix: change the files
+  --write             fix, guard: change the files
   --repo <owner/name> report, stop: another repository (default: origin)
   --days <n>          report: how far back to look (default 7)
   --public            Price standard runners at $0, as GitHub does for public repositories
@@ -151,10 +154,22 @@ function runScan(): void {
 }
 
 function runFix(): void {
-  const root = repoRoot(cwd);
   const timeout = number('timeout', 30);
   if (timeout < 1) throw new UserError('--timeout should be at least 1');
-  const fixes = fixRepo(loadRepo(root), inGit() ? ledger().durations() : {}, timeout);
+  const fixes = fixRepo(loadRepo(repoRoot(cwd)), inGit() ? ledger().durations() : {}, timeout);
+  showEdits(fixes, 'fix', 'Nothing to fix.', 'Check that no job needs longer than its new limit, then commit.');
+}
+
+function runGuard(): void {
+  showEdits(
+    guardRepo(loadRepo(repoRoot(cwd))),
+    'guard',
+    'Nothing to guard.',
+    `Commit it, then make "fuse" a required check, because GitHub lets skipped jobs through.`,
+  );
+}
+
+function showEdits(fixes: FileFix[], command: string, nothing: string, next: string): void {
   const changed = fixes.filter((f) => f.edits.length);
   for (const f of fixes) {
     if (!f.edits.length && !f.notes.length) continue;
@@ -167,14 +182,14 @@ function runFix(): void {
     print();
   }
   if (changed.length === 0) {
-    print('Nothing to fix.');
+    print(nothing);
     return;
   }
   const files = `${changed.length} file${changed.length === 1 ? '' : 's'}`;
   if (opt.write) {
-    for (const f of changed) writeFileSync(join(root, f.path), f.text);
-    print(green(`Changed ${files}.`) + ' Check that no job needs longer than its new limit, then commit.');
-  } else print(`Run ${bold('pushfuse fix --write')} to change ${files}.`);
+    for (const f of changed) writeFileSync(join(repoRoot(cwd), f.path), f.text);
+    print(green(`Changed ${files}.`) + ` ${next}`);
+  } else print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
 }
 
 function runArm(): void {
@@ -302,6 +317,7 @@ const commands: Record<string, () => void | Promise<void>> = {
   scan: runScan,
   fix: runFix,
   arm: runArm,
+  guard: runGuard,
   disarm: () => {
     needGit();
     print(disarm(cwd) ? 'Disarmed. The hook is gone.' : 'There was no pushfuse hook to remove.');

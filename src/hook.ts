@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { type Config, loadConfig } from './config.ts';
 import { expectedCost } from './estimate.ts';
 import { defaultBranch, git, originSlug, repoRoot, stateDir, tryGit } from './git.ts';
-import { Ledger, type PushEntry, withinHour } from './ledger.ts';
+import { Ledger, type PushEntry, TAGS, withinHour } from './ledger.ts';
 import { overLimit, usd } from './limits.ts';
 import { jobsForPush, loadRepo } from './workflow.ts';
 
@@ -60,18 +60,24 @@ export function disarm(cwd: string): boolean {
 
 export interface PushedRef {
   localSha: string;
-  branch: string;
+  ref: string;
+  branch?: string;
+  tag?: string;
   remoteSha: string;
 }
 
-/** Git sends one line per ref on stdin. Tags and deleted branches are left alone. */
+/** GitHub starts nothing for tags when more than three are pushed at once. */
+const MAX_TAGS = 3;
+
+/** Git sends one line per ref on stdin. Deleted branches and tags are left alone. */
 export function parseRefs(stdin: string): PushedRef[] {
-  return stdin.split('\n').flatMap((line) => {
-    const [, localSha, remoteRef, remoteSha] = line.trim().split(/\s+/);
-    if (!localSha || !remoteRef || !remoteSha || ZERO.test(localSha)) return [];
-    const branch = /^refs\/heads\/(.+)$/.exec(remoteRef)?.[1];
-    return branch ? [{ localSha, branch, remoteSha }] : [];
+  const refs = stdin.split('\n').flatMap((line): PushedRef[] => {
+    const [, localSha, ref, remoteSha] = line.trim().split(/\s+/);
+    if (!localSha || !ref || !remoteSha || ZERO.test(localSha)) return [];
+    const [, kind, name] = /^refs\/(heads|tags)\/(.+)$/.exec(ref) ?? [];
+    return name ? [{ localSha, ref, [kind === 'tags' ? 'tag' : 'branch']: name, remoteSha }] : [];
   });
+  return refs.filter((r) => r.tag !== undefined).length > MAX_TAGS ? refs.filter((r) => r.tag === undefined) : refs;
 }
 
 /** GitHub only looks at the first 300 files, so past that treat every path filter as matching. */
@@ -108,14 +114,15 @@ export async function checkPush({ cwd, remote, stdin, env, now = Date.now() }: P
   const cost = { publicRepo: config.publicRepo, assumeMinutes: config.assumeMinutes, durations };
 
   const planned: PushEntry[] = refs.map((ref) => {
-    const entry = { type: 'push' as const, at: now, branch: ref.branch, sha: ref.localSha, by: agent ?? 'person' };
+    const entry = { type: 'push' as const, at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? 'person' };
     if (SKIP_CI.test(tryGit(cwd, 'log', '-1', '--format=%B', ref.localSha) ?? '')) return { ...entry, usd: 0, jobs: 0 };
     const jobs = jobsForPush(
       repo,
       {
-        branch: ref.branch,
+        branch: ref.branch ?? base,
+        tag: ref.tag,
         defaultBranch: base,
-        pullRequest: ref.branch !== base,
+        pullRequest: ref.tag === undefined && ref.branch !== base,
         files: ZERO.test(ref.remoteSha) ? undefined : changedFiles(cwd, `${ref.remoteSha}..${ref.localSha}`),
         prFiles: changedFiles(cwd, `${remote}/${base}...${ref.localSha}`),
       },
@@ -127,11 +134,11 @@ export async function checkPush({ cwd, remote, stdin, env, now = Date.now() }: P
   return ledger.locked(() => {
     // A push that starts no jobs costs nothing, and pushing the same commit again after a failed push is not a new one.
     const past = ledger.recent(now);
-    const counted = planned.filter((p) => p.jobs > 0 && !past.some((e) => e.sha === p.sha && e.branch === p.branch));
+    const counted = planned.filter((p) => p.jobs > 0 && !past.some((e) => e.sha === p.sha && e.ref === p.ref));
     const spent = past.reduce((s, e) => s + e.usd, 0);
     let repoUsd = spent;
-    for (const p of counted) {
-      const branch = past.filter((e) => e.branch === p.branch);
+    for (const [i, p] of counted.entries()) {
+      const branch = [...past, ...counted.slice(0, i)].filter((e) => e.branch === p.branch);
       repoUsd += p.usd;
       const reason = overLimit(
         {
@@ -158,7 +165,7 @@ export async function checkPush({ cwd, remote, stdin, env, now = Date.now() }: P
 /** Written to be read by a coding agent as much as by a person. */
 function blownMessage(p: PushEntry, reason: string, agent: string | undefined): string {
   return [
-    `pushfuse: push to "${p.branch}" stopped, because ${reason}.`,
+    `pushfuse: push to "${p.ref.replace(/^refs\/(heads|tags)\//, '')}" stopped, because ${reason}.`,
     `This push would start ${p.jobs} CI job${p.jobs === 1 ? '' : 's'}, about ${usd(p.usd)}.`,
     '',
     'What to do instead:',

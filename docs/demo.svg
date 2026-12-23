@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="974" height="604" viewBox="0 0 974 604" role="img" aria-label="pushfuse scan shows what one push can cost, then the hook stops an agent's push">
+<rect width="100%" height="100%" rx="10" fill="#0d1117"/>
+<circle cx="24" cy="22" r="6" fill="#ff5f56"/><circle cx="44" cy="22" r="6" fill="#ffbd2e"/><circle cx="64" cy="22" r="6" fill="#27c93f"/>
+<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="13.4" fill="#e6edf3">
+<text x="24" y="58" xml:space="preserve"><tspan fill="#8b949e">$</tspan> npx github:rajak73/pushfuse scan</text>
+<text x="24" y="78" xml:space="preserve"></text>
+<text x="24" y="98" xml:space="preserve"><tspan font-weight="700">One push to a branch with an open pull request starts 16 jobs.</tspan></text>
+<text x="24" y="118" xml:space="preserve"></text>
+<text x="24" y="138" xml:space="preserve">  If every job ends within a minute            $0.34</text>
+<text x="24" y="158" xml:space="preserve">  If every job takes 5 minutes                 $1.68</text>
+<text x="24" y="178" xml:space="preserve">  If every job hangs until GitHub stops it   $120.96</text>
+<text x="24" y="198" xml:space="preserve"></text>
+<text x="24" y="218" xml:space="preserve">An agent that pushes 50 times in a day: about <tspan font-weight="700">$84.00</tspan>, and up to <tspan font-weight="700" fill="#ff7b72">$6048.00</tspan> if jobs hang.</text>
+<text x="24" y="238" xml:space="preserve"></text>
+<text x="24" y="258" xml:space="preserve"><tspan font-weight="700">What makes it expensive</tspan></text>
+<text x="24" y="278" xml:space="preserve">  <tspan font-weight="700" fill="#ff7b72">HIGH</tspan>  ci.yml › test: no timeout-minutes, so a stuck job runs 6 hours on each of 12 machines<tspan fill="#8b949e"> ($112.32)</tspan></text>
+<text x="24" y="298" xml:space="preserve">  <tspan font-weight="700" fill="#ff7b72">HIGH</tspan>  ci.yml › lint: no timeout-minutes, so a stuck job runs 6 hours on each of 2 machines<tspan fill="#8b949e"> ($4.32)</tspan></text>
+<text x="24" y="318" xml:space="preserve">  <tspan font-weight="700" fill="#ff7b72">HIGH</tspan>  ci.yml › e2e: no timeout-minutes, so a stuck job runs 6 hours on each of 2 machines<tspan fill="#8b949e"> ($4.32)</tspan></text>
+<text x="24" y="338" xml:space="preserve">  <tspan font-weight="700" fill="#ff7b72">HIGH</tspan>  ci.yml: old runs keep going after a newer push replaces them</text>
+<text x="24" y="358" xml:space="preserve">  <tspan fill="#e3b341">MED </tspan>  ci.yml › test: uses macOS on every push, which costs 10 times as much as Linux<tspan fill="#8b949e"> ($89.28)</tspan></text>
+<text x="24" y="378" xml:space="preserve">  <tspan fill="#e3b341">MED </tspan>  ci.yml: push and pull_request both fire, so every job runs twice<tspan fill="#8b949e"> ($60.48)</tspan></text>
+<text x="24" y="398" xml:space="preserve"></text>
+<text x="24" y="418" xml:space="preserve"><tspan fill="#8b949e"># an agent, a few pushes later</tspan></text>
+<text x="24" y="438" xml:space="preserve"><tspan fill="#8b949e">$</tspan> git push origin fix-login</text>
+<text x="24" y="458" xml:space="preserve"><tspan font-weight="700" fill="#ff7b72">pushfuse: push to "fix-login" stopped, because this would be push 11 to the branch in an hour, and the limit is 10.</tspan></text>
+<text x="24" y="478" xml:space="preserve">This push would start 16 CI jobs, about $1.68.</text>
+<text x="24" y="498" xml:space="preserve"></text>
+<text x="24" y="518" xml:space="preserve">What to do instead:</text>
+<text x="24" y="538" xml:space="preserve">  1. Keep committing locally. Nothing is lost.</text>
+<text x="24" y="558" xml:space="preserve">  2. Run the tests on this machine, and push once when they pass.</text>
+<text x="24" y="578" xml:space="preserve">  3. If the push is needed now, stop and ask the person you work for. Only they should run "pushfuse reset".</text>
+</g>
+</svg>

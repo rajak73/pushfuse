@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { burstCost, expectedCost, lowestCost, worstCost } from '../src/estimate.ts';
+import { priceRunner } from '../src/pricing.ts';
+import { cancelsOldRuns, expandMatrix, jobsForPush } from '../src/workflow.ts';
+import { wf } from './helpers.ts';
+
+const pr = { branch: 'feature/x', defaultBranch: 'main', pullRequest: true };
+const jobs = (...texts: string[]) => jobsForPush({ workflows: texts.map((t, i) => wf(t, `w${i}.yml`)), errors: [] }, pr, { repository: 'me/app' });
+const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+
+test('prices runners from their labels', () => {
+  const usd = (...l: string[]) => priceRunner(l).usdPerMinute;
+  assert.equal(usd('ubuntu-latest'), 0.006);
+  assert.equal(usd('ubuntu-slim'), 0.002);
+  assert.equal(usd('ubuntu-24.04-arm'), 0.005);
+  assert.equal(usd('windows-2025'), 0.01);
+  assert.equal(usd('macos-15'), 0.062);
+  assert.equal(usd('macos-15-xlarge'), 0.102);
+  assert.equal(usd('macos-15-large'), 0.077);
+  assert.equal(usd('ubuntu-latest-16-cores'), 0.042);
+  assert.equal(usd('self-hosted', 'linux'), 0);
+  assert.equal(usd('depot-ubuntu-24.04-8'), 0);
+  assert.ok(priceRunner(['our-big-box']).guessed);
+});
+
+test('expands a matrix with include and exclude like the example in the GitHub docs', () => {
+  const combos = expandMatrix(
+    {
+      fruit: ['apple', 'pear'],
+      animal: ['cat', 'dog'],
+      include: [{ color: 'green' }, { color: 'pink', animal: 'cat' }, { fruit: 'apple', shape: 'circle' }, { fruit: 'banana' }, { fruit: 'banana', animal: 'cat' }],
+    },
+    {},
+  );
+  assert.deepEqual(combos, [
+    { fruit: 'apple', animal: 'cat', color: 'pink', shape: 'circle' },
+    { fruit: 'apple', animal: 'dog', color: 'green', shape: 'circle' },
+    { fruit: 'pear', animal: 'cat', color: 'pink' },
+    { fruit: 'pear', animal: 'dog', color: 'green' },
+    { fruit: 'banana' },
+    { fruit: 'banana', animal: 'cat' },
+  ]);
+  assert.equal(expandMatrix({ os: ['a', 'b'], n: [1, 2], exclude: [{ os: 'a', n: 1 }] }, {}).length, 3);
+  assert.equal(expandMatrix({ include: [{ a: 1 }, { a: 2 }] }, {}).length, 2);
+  assert.equal(expandMatrix(undefined, {}).length, 1);
+});
+
+test('adds up a push: matrix, time limits, rounding and both events', () => {
+  const list = jobs(`
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: \${{ matrix.os }}
+    timeout-minutes: 10
+    strategy: { matrix: { os: [ubuntu-latest, macos-latest] } }
+    steps: []
+  lint:
+    runs-on: ubuntu-latest
+    steps: []
+`);
+  assert.equal(list.length, 6);
+  near(worstCost(list, {}), 2 * (10 * 0.006 + 10 * 0.062 + 360 * 0.006));
+  near(lowestCost(list, {}), 2 * (0.006 + 0.062 + 0.006));
+  near(expectedCost(list, { assumeMinutes: 2.5 }), 2 * 3 * (0.006 + 0.062 + 0.006));
+  near(worstCost(list, { publicRepo: true }), 0);
+  const seen = { '.github/workflows/w0.yml::lint': { average: 30, longest: 40, runs: 2 } };
+  near(expectedCost(list, { assumeMinutes: 1, durations: seen }), 2 * (0.006 + 0.062 + 30 * 0.006));
+});
+
+test('leaves out jobs that a condition rules out, and the jobs that need them', () => {
+  const list = jobs(`
+on: pull_request
+jobs:
+  a: { runs-on: ubuntu-latest, if: "github.event_name == 'push'", steps: [] }
+  b: { runs-on: ubuntu-latest, needs: a, steps: [] }
+  c: { runs-on: ubuntu-latest, needs: [a, b], if: always(), steps: [] }
+  d: { runs-on: ubuntu-latest, if: "github.repository == 'other/app'", steps: [] }
+  e: { runs-on: ubuntu-latest, if: needs.x.outputs.y == 'true', steps: [] }
+`);
+  assert.deepEqual(list.map((j) => [j.jobId, j.maybe]), [['c', false], ['e', true]]);
+});
+
+test('follows local reusable workflows and workflow_run chains', () => {
+  const list = jobs(
+    `
+name: CI
+on: pull_request
+jobs:
+  call:
+    uses: ./.github/workflows/w1.yml
+    with: { os: windows-latest }
+    strategy: { matrix: { n: [1, 2] } }
+  far: { uses: org/repo/.github/workflows/x.yml@v1 }
+`,
+    `
+on: { workflow_call: { inputs: { os: { type: string, default: ubuntu-latest } } } }
+jobs: { inner: { runs-on: "\${{ inputs.os }}", steps: [] } }
+`,
+    `
+on: { workflow_run: { workflows: [CI], types: [completed] } }
+jobs: { after: { runs-on: ubuntu-slim, steps: [] } }
+`,
+  );
+  assert.deepEqual(list.map((j) => [j.jobId, j.runner.label, j.external]), [
+    ['inner', 'windows-latest', false],
+    ['inner', 'windows-latest', false],
+    ['far', 'org/repo/.github/workflows/x.yml@v1', true],
+    ['after', 'ubuntu-slim', false],
+  ]);
+  assert.equal(list[3]!.timeout, 15);
+});
+
+test('two workflows that start each other do not loop forever', () => {
+  const loop = (name: string, other: string) =>
+    `{ name: ${name}, on: { push: {}, workflow_run: { workflows: [${other}] } }, jobs: { j: { runs-on: ubuntu-latest, steps: [] } } }`;
+  assert.equal(jobs(loop('A', 'B'), loop('B', 'A')).length, 4);
+});
+
+test('knows when a new push cancels the old run', () => {
+  const on = { 'github.event_name': 'pull_request', 'github.ref': 'refs/pull/1/merge', 'github.head_ref': 'x' };
+  const group = (g: string, cancel: unknown = true) => cancelsOldRuns({ group: g, 'cancel-in-progress': cancel }, on);
+  assert.equal(group('${{ github.workflow }}-${{ github.ref }}'), true);
+  assert.equal(group('${{ github.head_ref || github.run_id }}'), true);
+  assert.equal(group('${{ github.sha }}'), false);
+  assert.equal(group('ci-${{ github.run_id }}'), false);
+  assert.equal(group('ci', false), false);
+  assert.equal(group('ci', "${{ github.event_name == 'pull_request' }}"), true);
+  assert.equal(group('ci', "${{ github.event_name == 'push' }}"), false);
+  assert.equal(cancelsOldRuns('ci', on), false);
+  assert.equal(cancelsOldRuns({ group: '${{ github.head_ref || github.run_id }}', 'cancel-in-progress': true }, { ...on, 'github.head_ref': '' }), false);
+});
+
+test('a burst bills cancelled runs only until the next push', () => {
+  const text = (extra: string) => `
+on: pull_request
+${extra}
+jobs: { t: { runs-on: ubuntu-latest, timeout-minutes: 60, steps: [] } }
+`;
+  const worst = (list: ReturnType<typeof jobs>) => burstCost(list, 10, 5, (j) => j.timeout, {});
+  near(worst(jobs(text(''))), 10 * 60 * 0.006);
+  near(worst(jobs(text('concurrency: { group: "${{ github.ref }}", cancel-in-progress: true }'))), (9 * 5 + 60) * 0.006);
+});

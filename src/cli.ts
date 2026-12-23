@@ -1,0 +1,326 @@
+#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { CONFIG_FILE, loadConfig } from './config.ts';
+import { isMeasured } from './estimate.ts';
+import { fixRepo } from './fix.ts';
+import { defaultBranch, originSlug, repoRoot, stateDir, tryGit } from './git.ts';
+import { GitHub, findToken, learnDurations } from './github.ts';
+import { arm, checkPush, detectAgent, disarm } from './hook.ts';
+import { Ledger, withinHour } from './ledger.ts';
+import { usd } from './limits.ts';
+import { PRICES_CHECKED_ON } from './pricing.ts';
+import { type Line, buildReport, fetchHistory } from './report.ts';
+import { type Finding, scan } from './scan.ts';
+import { bold, clip, dim, green, red, table, yellow } from './ui.ts';
+import { loadRepo } from './workflow.ts';
+
+const HELP = `${bold('pushfuse')}: a fuse for your CI bill
+
+  ${bold('scan')}     What one push can cost, and what makes it expensive. Works offline.
+  ${bold('fix')}      Add missing time limits and stop outdated runs. Shows the change first.
+  ${bold('arm')}      Install a git hook that stops pushes once a limit is reached.
+  ${bold('disarm')}   Remove the hook.
+  ${bold('status')}   What this clone has pushed in the last 24 hours.
+  ${bold('reset')}    Start the count again after the fuse has blown.
+  ${bold('report')}   Where the minutes really went, from GitHub's run history.
+  ${bold('stop')}     Cancel every run that is queued or running now.
+
+Options
+  --branch <name>     scan: pretend to push this branch (default: a feature branch with an open PR)
+  --pushes <n>        scan: pushes a day for the agent estimate (default 50)
+  --gap <minutes>     scan: time between two pushes (default 5)
+  --max-usd <n>       scan: exit with 1 when the worst case for one push is higher
+  --timeout <n>       fix: time limit for jobs we have no history for (default 30)
+  --write             fix: change the files
+  --repo <owner/name> report, stop: another repository (default: origin)
+  --days <n>          report: how far back to look (default 7)
+  --public            Price standard runners at $0, as GitHub does for public repositories
+  --yes               stop: really cancel
+  --json              scan, report: print JSON
+`;
+
+class UserError extends Error {}
+
+const { values: opt, positionals } = parse();
+function parse() {
+  try {
+    return parseArgs({
+      allowPositionals: true,
+      options: {
+        branch: { type: 'string' },
+        pushes: { type: 'string' },
+        gap: { type: 'string' },
+        'max-usd': { type: 'string' },
+        timeout: { type: 'string' },
+        write: { type: 'boolean' },
+        repo: { type: 'string' },
+        days: { type: 'string' },
+        public: { type: 'boolean' },
+        yes: { type: 'boolean' },
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'v' },
+      },
+    });
+  } catch (e) {
+    console.error(`pushfuse: ${(e as Error).message}`);
+    process.exit(2);
+  }
+}
+
+function number(name: 'pushes' | 'gap' | 'max-usd' | 'timeout' | 'days', fallback: number): number {
+  const raw = opt[name];
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (raw.trim() === '' || !(n >= 0)) throw new UserError(`--${name} should be a number, 0 or more`);
+  return n;
+}
+
+const cwd = process.cwd();
+const inGit = (): boolean => tryGit(cwd, 'rev-parse', '--git-dir') !== undefined;
+const needGit = (): void => {
+  if (!inGit()) throw new UserError('run this inside a git repository');
+};
+const ledger = (): Ledger => new Ledger(stateDir(cwd));
+const print = (s = ''): void => console.log(s);
+
+function runScan(): void {
+  const root = repoRoot(cwd);
+  const repo = loadRepo(root);
+  if (repo.workflows.length === 0 && repo.errors.length === 0) {
+    print('No workflows found in .github/workflows, so pushes here cost nothing.');
+    return;
+  }
+  const config = loadConfig(root);
+  const publicRepo = opt.public ?? config.publicRepo;
+  const base = defaultBranch(cwd);
+  const branch = opt.branch ?? 'feature/example';
+  const durations = inGit() ? ledger().durations() : {};
+  const result = scan(repo, {
+    scenario: { branch, defaultBranch: base, pullRequest: branch !== base },
+    pushes: number('pushes', 50),
+    gap: number('gap', 5),
+    publicRepo,
+    assumeMinutes: config.assumeMinutes,
+    durations,
+    repository: originSlug(cwd),
+  });
+  const max = opt['max-usd'] === undefined ? Infinity : number('max-usd', 0);
+  if (result.perPush.worst > max) process.exitCode = 1;
+
+  if (opt.json) {
+    print(JSON.stringify({ ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
+    return;
+  }
+
+  const { jobs, perPush, agentDay } = result;
+  const target = branch === base ? `to ${base}` : 'to a branch with an open pull request';
+  print();
+  const maybe = jobs.filter((j) => j.maybe).length;
+  print(bold(`One push ${target} starts ${maybe ? 'up to ' : ''}${jobs.length} job${jobs.length === 1 ? '' : 's'}.`));
+  if (maybe) print(dim(`${maybe} of them may be skipped, depending on conditions that are only known at run time.`));
+  print();
+  if (publicRepo && perPush.worst === 0) {
+    print('They cost nothing, because standard runners are free in public repositories.');
+    return;
+  }
+  print(table([
+    ['If every job ends within a minute', usd(perPush.lowest)],
+    [isMeasured({ durations }) ? 'If every job takes its usual time' : `If every job takes ${config.assumeMinutes} minutes`, usd(perPush.expected)],
+    ['If every job hangs until GitHub stops it', usd(perPush.worst)],
+  ]));
+  print();
+  print(`An agent that pushes ${agentDay.pushes} times in a day: about ${bold(usd(agentDay.expected))}, and up to ${red(usd(agentDay.worst))} if jobs hang.`);
+
+  const tag = (f: Finding): string => (f.level === 'high' ? red('HIGH') : f.level === 'medium' ? yellow('MED ') : dim('INFO'));
+  if (result.findings.length) print(`\n${bold('What makes it expensive')}`);
+  const shown = result.findings.slice(0, 12);
+  for (const f of shown) print(`  ${tag(f)}  ${f.where}: ${f.problem}${f.usd ? dim(` (${usd(f.usd)})`) : ''}`);
+  if (result.findings.length > shown.length) print(dim(`  and ${result.findings.length - shown.length} more, see --json`));
+  for (const e of repo.errors) print(`  ${yellow('SKIP')}  ${e.path}: ${e.message}`);
+
+  print();
+  if (result.findings.some((f) => f.fixable)) print(`Next: ${bold('pushfuse fix')} shows a repair, and ${bold('pushfuse arm')} stops runaway pushes.`);
+  else print(`Next: ${bold('pushfuse arm')} stops runaway pushes.`);
+  if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "pushfuse report" once to use your real run times.`));
+  if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
+}
+
+function runFix(): void {
+  const root = repoRoot(cwd);
+  const timeout = number('timeout', 30);
+  if (timeout < 1) throw new UserError('--timeout should be at least 1');
+  const fixes = fixRepo(loadRepo(root), inGit() ? ledger().durations() : {}, timeout);
+  const changed = fixes.filter((f) => f.edits.length);
+  for (const f of fixes) {
+    if (!f.edits.length && !f.notes.length) continue;
+    print(bold(f.path));
+    for (const e of f.edits) {
+      print(dim(`  line ${e.line}: ${e.why}`));
+      for (const l of e.added.filter(Boolean)) print(green(`  + ${l}`));
+    }
+    for (const n of f.notes) print(yellow(`  not changed: ${n}`));
+    print();
+  }
+  if (changed.length === 0) {
+    print('Nothing to fix.');
+    return;
+  }
+  const files = `${changed.length} file${changed.length === 1 ? '' : 's'}`;
+  if (opt.write) {
+    for (const f of changed) writeFileSync(join(root, f.path), f.text);
+    print(green(`Changed ${files}.`) + ' Check that no job needs longer than its new limit, then commit.');
+  } else print(`Run ${bold('pushfuse fix --write')} to change ${files}.`);
+}
+
+function runArm(): void {
+  needGit();
+  const root = repoRoot(cwd);
+  const { limits } = loadConfig(root);
+  const bundle = fileURLToPath(import.meta.url);
+  if (!bundle.endsWith('js')) throw new UserError('build first with "npm run build", then run dist/pushfuse.js');
+  const result = arm(cwd, bundle);
+  if (!result.ok) {
+    print(yellow('This repository already has a pre-push hook, and pushfuse did not change it.'));
+    print(`Add this line to ${result.path}, before anything that reads standard input:\n\n  ${result.line}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  print(green('Armed.') + ` Pushes from this clone and its worktrees stop at:`);
+  print(table([
+    ['Pushes to one branch in an hour', String(limits.pushesPerHour)],
+    ['One branch in 24 hours', usd(limits.usdPerBranchPerDay)],
+    ['The whole repository in 24 hours', usd(limits.usdPerDay)],
+  ]));
+  print(dim(`Change the limits in ${CONFIG_FILE}. Run "pushfuse disarm" to remove the hook.`));
+}
+
+async function runPrePush(): Promise<void> {
+  try {
+    const verdict = await checkPush({ cwd, remote: positionals[1] || 'origin', stdin: readFileSync(0, 'utf8'), env: process.env });
+    if (verdict.message) console.error(verdict.message);
+    if (!verdict.allowed) process.exitCode = 1;
+  } catch (e) {
+    // A bug or a broken config must never keep someone from pushing their work.
+    console.error(`pushfuse: could not check this push, so it was let through (${(e as Error).message})`);
+  }
+}
+
+function runStatus(): void {
+  needGit();
+  const { limits } = loadConfig(repoRoot(cwd));
+  const now = Date.now();
+  const recent = ledger().recent(now);
+  if (recent.length === 0) {
+    print('No pushes counted in the last 24 hours.');
+    return;
+  }
+  const rows = [...Map.groupBy(recent, (e) => e.branch)].map(([branch, list]) => [
+    clip(branch, 40),
+    `${list.filter((e) => withinHour(e, now)).length} in the last hour`,
+    `${list.length} in 24 hours`,
+    usd(list.reduce((s, e) => s + e.usd, 0)),
+    [...new Set(list.map((e) => e.by))].join(', '),
+  ]);
+  print(table(rows));
+  print(`\nTotal: ${bold(usd(recent.reduce((s, e) => s + e.usd, 0)))} of ${usd(limits.usdPerDay)}, estimated.`);
+}
+
+async function runReset(): Promise<void> {
+  needGit();
+  const agent = detectAgent(process.env);
+  if (agent) throw new UserError(`"reset" is for the person in charge, and this shell belongs to an agent (${agent}). Ask them to run it.`);
+  const l = ledger();
+  await l.locked(() => l.append({ type: 'reset', at: Date.now() }));
+  print(green('Fuse reset.') + ' The count starts again from zero.');
+}
+
+function client(): { gh: GitHub; slug: string } {
+  const slug = opt.repo ?? originSlug(cwd);
+  if (!slug || !/^[\w.-]+\/[\w.-]+$/.test(slug)) throw new UserError('name the repository with --repo owner/name');
+  return { slug, gh: new GitHub(slug, findToken(process.env)) };
+}
+
+async function runReport(): Promise<void> {
+  const { gh, slug } = client();
+  const days = number('days', 7);
+  const now = Date.now();
+  const publicRepo = opt.public ?? (await gh.isPublic());
+  const history = await fetchHistory(gh, new Date(now - days * 86_400_000));
+  // Public repositories are not billed, so show what the same runs would cost in a private one.
+  const r = buildReport(history, false, now);
+  if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history));
+  if (opt.json) {
+    print(JSON.stringify({ repository: slug, days, publicRepo, ...r }, null, 2));
+    return;
+  }
+  if (r.runs === 0) {
+    print(`No runs in ${slug} in the last ${days} days.`);
+    return;
+  }
+  print(`\n${bold(slug)}, last ${days} days: ${r.runs} runs, ${r.total.minutes} minutes, ${bold(usd(r.total.usd))}`);
+  if (publicRepo) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
+  if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold('pushfuse fix')} stops that.`);
+  const section = (title: string, lines: Line[]): void => {
+    print(`\n${bold(title)}`);
+    print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), `${l.runs} runs`, `${l.minutes} min`, usd(l.usd)])));
+  };
+  section('By branch', r.branches);
+  section('By workflow', r.workflows);
+  section('By who started it', r.actors);
+  if (history.length >= 1000) print(yellow('\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days.'));
+  print(dim(`\nWorked out from job times and prices checked ${PRICES_CHECKED_ON}. GitHub's invoice has the final word.`));
+}
+
+async function runStop(): Promise<void> {
+  const { gh, slug } = client();
+  const week = new Date(Date.now() - 7 * 86_400_000);
+  const runs = (await Promise.all(['in_progress', 'queued'].map((status) => gh.runsSince(week, { status })))).flat();
+  if (runs.length === 0) {
+    print(`Nothing is running in ${slug}.`);
+    return;
+  }
+  for (const r of runs) print(`  ${clip(r.name, 30)}  ${dim(clip(r.head_branch ?? '', 40))}  ${r.status}`);
+  if (!opt.yes) {
+    print(`\nRun ${bold('pushfuse stop --yes')} to cancel ${runs.length === 1 ? 'this run' : `these ${runs.length} runs`}.`);
+    return;
+  }
+  const results = await Promise.allSettled(runs.map((r) => gh.cancel(r.id)));
+  const failed = results.filter((x) => x.status === 'rejected');
+  print(green(`\nAsked GitHub to cancel ${runs.length - failed.length} of ${runs.length}.`));
+  if (failed.length) {
+    print(yellow(String((failed[0]!.reason as Error).message)));
+    process.exitCode = 1;
+  }
+}
+
+const commands: Record<string, () => void | Promise<void>> = {
+  scan: runScan,
+  fix: runFix,
+  arm: runArm,
+  disarm: () => {
+    needGit();
+    print(disarm(cwd) ? 'Disarmed. The hook is gone.' : 'There was no pushfuse hook to remove.');
+  },
+  status: runStatus,
+  reset: runReset,
+  report: runReport,
+  stop: runStop,
+  'pre-push': runPrePush,
+};
+
+const name = positionals[0] ?? (opt.help || opt.version ? '' : 'scan');
+try {
+  if (opt.version) print(__VERSION__);
+  else if (opt.help || name === 'help') print(HELP);
+  else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);
+  else await commands[name]!();
+} catch (e) {
+  console.error(`pushfuse: ${(e as Error).message}`);
+  process.exitCode = 2;
+}
+
+declare const __VERSION__: string;

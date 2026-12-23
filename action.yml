@@ -1,0 +1,25 @@
+name: pushfuse
+description: Stop a workflow before the expensive jobs start when a branch or repository is over its CI budget.
+author: rajak73
+branding:
+  icon: zap-off
+  color: orange
+inputs:
+  token:
+    description: Token that can read this repository's runs. The default needs "actions, contents and pull-requests - read".
+    default: ${{ github.token }}
+  pushes-per-hour:
+    description: Pushes to one branch in an hour. Overrides .pushfuse.yml.
+  usd-per-branch-per-day:
+    description: Dollars one branch may use in 24 hours. Overrides .pushfuse.yml.
+  usd-per-day:
+    description: Dollars the repository may use in 24 hours. Overrides .pushfuse.yml.
+  override-label:
+    description: A pull request with this label is let through. Leave empty to turn this off.
+    default: pushfuse-override
+outputs:
+  blown:
+    description: '"true" when a limit was reached.'
+runs:
+  using: node24
+  main: dist/action.js

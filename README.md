@@ -1,0 +1,122 @@
+# pushfuse
+
+**A fuse for your CI bill.** Coding agents push all day, and every push can start your whole GitHub Actions pipeline. pushfuse tells you what one push can cost, and stops the pushes when a branch goes over its budget.
+
+![pushfuse scan shows what one push can cost, then the hook stops an agent's push](docs/demo.svg)
+
+In December 2026 a developer [reported a GitHub bill of about $35,000](https://news.sulat.com/2026/12/19/github-actions-agent-bill/) after coding agents triggered builds on personal projects. GitHub's budgets can stop spending for an account or a repository, which also stops everyone else's work. They can't stop one runaway branch. pushfuse can.
+
+## Quick start
+
+You need Node 22 or newer. Run this inside any repository that uses GitHub Actions:
+
+```sh
+npx github:rajak73/pushfuse scan
+```
+
+It reads your workflow files and nothing else. It needs no token and no account, and sends nothing anywhere. Then:
+
+```sh
+npx github:rajak73/pushfuse fix     # show the missing time limits and cancel rules
+npx github:rajak73/pushfuse arm     # stop runaway pushes from this clone
+```
+
+## What it does
+
+| Command | What you get |
+|---|---|
+| `scan` | How many jobs one push starts, what they cost, and what makes them expensive |
+| `fix` | Adds `timeout-minutes` and `concurrency` where they are missing. It only inserts lines, and only with `--write` |
+| `arm` | A `pre-push` hook that stops a push once the branch or repository is over its limit |
+| `status` | What this clone has pushed in the last 24 hours |
+| `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
+| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing |
+| `stop` | Cancels everything that is queued or running, for when it is already going wrong |
+
+`report` and `stop` need a token. They use `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login.
+
+### The hook stops the push, not the build
+
+A run that never starts costs nothing. The hook works out which workflows this push would start, using the files that changed, your branch and path filters, the matrix and `if:` conditions. It adds the estimate to what this clone has already pushed. Over the limit, the push stops, and the agent reads what to do instead:
+
+```text
+pushfuse: push to "fix-login" stopped, because this would be push 11 to the branch in an hour, and the limit is 10.
+This push would start 16 CI jobs, about $1.68.
+
+What to do instead:
+  1. Keep committing locally. Nothing is lost.
+  2. Run the tests on this machine, and push once when they pass.
+  3. If the push is needed now, stop and ask the person you work for. Only they should run "pushfuse reset".
+```
+
+Agents that work side by side in git worktrees share one budget.
+
+### The action catches what the hook can't
+
+A hook lives on one machine, and `git push --no-verify` skips it. The action checks the same limits on GitHub, from the real run history, before your expensive jobs start:
+
+```yaml
+jobs:
+  fuse:
+    runs-on: ubuntu-slim        # $0.002 a minute
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: rajak73/pushfuse@main
+
+  test:
+    needs: fuse                 # never starts when the fuse has blown
+    runs-on: ubuntu-latest
+    # ...
+```
+
+Two things to know:
+
+- **Make `fuse` a required check.** GitHub skips the jobs behind a failed one, and [a skipped job may not block merging](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+- **To let one pull request through,** add the `pushfuse-override` label and re-run the job.
+
+## Limits
+
+These are the defaults. To change them, add `.pushfuse.yml`:
+
+```yaml
+limits:
+  pushes-per-hour: 10          # to one branch
+  usd-per-branch-per-day: 20
+  usd-per-day: 50              # the whole repository
+
+assume-minutes: 5              # for jobs with no history yet
+only-agents: false             # true: people can push as often as they like
+public-repo: false             # true: standard runners are free
+```
+
+The action reads this file from your default branch, so a branch can't raise its own limit.
+
+Run `pushfuse report` once, and the hook uses your real run times in place of the 5 minutes.
+
+## What it can't do
+
+- **The dollars are estimates.** They come from [GitHub's price list](https://docs.github.com/en/billing/reference/actions-runner-pricing) and leave out your plan's included usage, storage and Copilot. Your invoice has the final word.
+- **The hook is a guard rail and not a lock.** An agent that wants to get past it can. Use the action too, and set a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) with "Stop usage" on as the last line.
+- **Some things are only known at run time,** such as step outputs and matrices built by a script. pushfuse counts those jobs and says how many there are.
+- **Pushed tags, scheduled runs and manual runs** are not counted by the hook. The action counts their cost.
+- **When pushfuse can't decide, it lets the push through** and says why. A bug here should never keep you from your work.
+
+## How common is this?
+
+We scanned the workflows of 39 well-known open-source projects. In 35 of them, at least one job has no time limit, so it can run for 6 hours when it hangs. Those projects are public and pay nothing for standard runners. A private repository that copies their setup would. [See the numbers and how to repeat them.](docs/survey.md)
+
+## What's next
+
+- One budget for a whole organisation, with limits per team and per agent
+- GitLab CI and Buildkite
+- A message in Slack when a fuse blows
+
+If one of these would help you, [open an issue](https://github.com/rajak73/pushfuse/issues) and say how you would use it. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to work on the code.
+
+## Licence
+
+[MIT](LICENSE)

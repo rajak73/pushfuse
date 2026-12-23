@@ -1,0 +1,4 @@
+# This repository is public, so standard runners are free and only the push count matters.
+public-repo: true
+limits:
+  pushes-per-hour: 20

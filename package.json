@@ -1,0 +1,49 @@
+{
+  "name": "pushfuse",
+  "version": "0.1.0",
+  "description": "A fuse for your CI bill. Stops coding agents from burning through GitHub Actions minutes, before the push leaves your machine.",
+  "type": "module",
+  "bin": {
+    "pushfuse": "dist/pushfuse.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test \"test/*.test.ts\"",
+    "check": "npm run typecheck && npm run build && npm test",
+    "demo": "npm run build && node scripts/demo.mjs"
+  },
+  "keywords": [
+    "github-actions",
+    "ci",
+    "cost",
+    "finops",
+    "coding-agents",
+    "claude-code",
+    "codex",
+    "cursor",
+    "git-hooks",
+    "budget"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rajak73/pushfuse.git"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "yaml": "^2.9.1"
+  }
+}

@@ -299,8 +299,7 @@ async function runReport(): Promise<void> {
 
 async function runStop(): Promise<void> {
   const { gh, slug } = client();
-  const week = new Date(Date.now() - 7 * 86_400_000);
-  const runs = (await Promise.all(['in_progress', 'queued'].map((status) => gh.runsSince(week, { status })))).flat();
+  const runs = await gh.activeRuns();
   if (runs.length === 0) {
     print(`Nothing is running in ${slug}.`);
     return;

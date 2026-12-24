@@ -81,10 +81,9 @@ export class GitHub {
   }
 
   /** Newest first. GitHub returns at most 1,000 runs for one search. */
-  async runsSince(since: Date, filter: { branch?: string; status?: string } = {}): Promise<Run[]> {
+  async runsSince(since: Date, filter: { branch?: string } = {}): Promise<Run[]> {
     const query = new URLSearchParams({ per_page: '100', created: `>=${since.toISOString().slice(0, 19)}Z` });
     if (filter.branch) query.set('branch', filter.branch);
-    if (filter.status) query.set('status', filter.status);
     const out: Run[] = [];
     for (let page = 1; page <= 10; page++) {
       query.set('page', String(page));
@@ -93,6 +92,21 @@ export class GitHub {
       if (runs.length < 100) break;
     }
     return out;
+  }
+
+  /**
+   * Every run that has not finished. GitHub's status filter lags: a run on its way from queued to running can be
+   * missing from both lists. So look at the newest runs without a filter too, and trust what that says.
+   */
+  async activeRuns(): Promise<Run[]> {
+    const page = async (query: string): Promise<Run[]> =>
+      (await this.json<{ workflow_runs: Run[] }>(`/actions/runs?per_page=100${query}`)).workflow_runs;
+    const lists = await Promise.all([
+      ...['queued', 'in_progress', 'waiting', 'pending', 'requested'].map((status) => page(`&status=${status}`)),
+      ...[3, 2, 1].map((n) => page(`&page=${n}`)),
+    ]);
+    const byId = new Map(lists.flat().map((run) => [run.id, run]));
+    return [...byId.values()].filter((run) => run.status !== 'completed').sort((a, b) => b.id - a.id);
   }
 
   /** Jobs of every attempt, because re-runs are billed too. */
@@ -107,7 +121,12 @@ export class GitHub {
   }
 
   async cancel(runId: number): Promise<void> {
-    await (await this.request(`/actions/runs/${runId}/cancel`, { method: 'POST' })).body?.cancel();
+    try {
+      await (await this.request(`/actions/runs/${runId}/cancel`, { method: 'POST' })).body?.cancel();
+    } catch (e) {
+      // 409: it finished before we got to it.
+      if (!(e instanceof GitHubError && e.status === 409)) throw e;
+    }
   }
 
   async labels(issue: number): Promise<string[]> {

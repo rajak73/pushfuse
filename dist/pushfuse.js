@@ -8165,7 +8165,6 @@ var GitHub = class {
   async runsSince(since, filter = {}) {
     const query = new URLSearchParams({ per_page: "100", created: `>=${since.toISOString().slice(0, 19)}Z` });
     if (filter.branch) query.set("branch", filter.branch);
-    if (filter.status) query.set("status", filter.status);
     const out = [];
     for (let page = 1; page <= 10; page++) {
       query.set("page", String(page));
@@ -8174,6 +8173,19 @@ var GitHub = class {
       if (runs.length < 100) break;
     }
     return out;
+  }
+  /**
+   * Every run that has not finished. GitHub's status filter lags: a run on its way from queued to running can be
+   * missing from both lists. So look at the newest runs without a filter too, and trust what that says.
+   */
+  async activeRuns() {
+    const page = async (query) => (await this.json(`/actions/runs?per_page=100${query}`)).workflow_runs;
+    const lists = await Promise.all([
+      ...["queued", "in_progress", "waiting", "pending", "requested"].map((status) => page(`&status=${status}`)),
+      ...[3, 2, 1].map((n) => page(`&page=${n}`))
+    ]);
+    const byId = new Map(lists.flat().map((run) => [run.id, run]));
+    return [...byId.values()].filter((run) => run.status !== "completed").sort((a, b) => b.id - a.id);
   }
   /** Jobs of every attempt, because re-runs are billed too. */
   async jobs(runId) {
@@ -8186,7 +8198,11 @@ var GitHub = class {
     return out;
   }
   async cancel(runId) {
-    await (await this.request(`/actions/runs/${runId}/cancel`, { method: "POST" })).body?.cancel();
+    try {
+      await (await this.request(`/actions/runs/${runId}/cancel`, { method: "POST" })).body?.cancel();
+    } catch (e) {
+      if (!(e instanceof GitHubError && e.status === 409)) throw e;
+    }
   }
   async labels(issue) {
     return (await this.json(`/issues/${issue}/labels?per_page=100`)).map((l) => l.name);
@@ -8928,8 +8944,7 @@ Worked out from job times and prices checked ${PRICES_CHECKED_ON}. GitHub's invo
 }
 async function runStop() {
   const { gh, slug } = client();
-  const week = new Date(Date.now() - 7 * 864e5);
-  const runs = (await Promise.all(["in_progress", "queued"].map((status) => gh.runsSince(week, { status })))).flat();
+  const runs = await gh.activeRuns();
   if (runs.length === 0) {
     print(`Nothing is running in ${slug}.`);
     return;

@@ -42,7 +42,7 @@ function routes(runs: Run[], jobs: Record<number, Job[]>, more: Route = () => un
     if (url.pathname === '/repos/me/app/actions/runs') {
       const status = url.searchParams.get('status');
       const list = status ? runs.filter((r) => r.status === status) : runs;
-      const page = Number(url.searchParams.get('page'));
+      const page = Number(url.searchParams.get('page') ?? 1);
       return { body: { workflow_runs: list.slice((page - 1) * 100, page * 100) } };
     }
     const id = /\/actions\/runs\/(\d+)\/jobs$/.exec(url.pathname)?.[1];
@@ -88,6 +88,18 @@ test('the action counts pushes, not workflows, and stops before reading any job'
   const r = await runAction(t, routes(runs, {}), { 'pushes-per-hour': '2' });
   assert.match(r.out, /push 3 to the branch in an hour/);
   assert.equal(r.calls.some((c) => c.endsWith('/jobs')), false);
+});
+
+test('merges to the default branch have no hourly limit, only the one for the repository', async (t) => {
+  const runs = [2, 3, 4].map((id) => makeRun(id, id));
+  const event = { repository: { private: true, default_branch: 'feature/x' } };
+  const ok = await runAction(t, routes(runs, {}), { 'pushes-per-hour': '1' }, event);
+  assert.equal(ok.code, 0);
+  const fork = { ...event, pull_request: { number: 7, head: { sha: 'sha1', ref: 'feature/x', repo: { full_name: 'me/app' } } } };
+  assert.equal((await runAction(t, routes(runs, {}), { 'pushes-per-hour': '1', 'override-label': '' }, fork)).code, 1);
+  assert.match(ok.summary, /in an hour \| 4 \| none/);
+  const spent = { 2: [makeJob(2, 1)] };
+  assert.match((await runAction(t, routes(runs, spent), { 'usd-per-day': '0' }, event)).out, /this repository would reach/);
 });
 
 test('the action reads limits from the default branch', async (t) => {
@@ -163,6 +175,22 @@ test('stop asks before it cancels', async (t) => {
   assert.equal(calls.some((c) => c.startsWith('POST')), false);
   assert.match((await cli(['stop', '--repo', 'me/app', '--yes'], dir, env)).out, /cancel 2 of 2/);
   assert.equal(calls.filter((c) => c.startsWith('POST')).length, 2);
+});
+
+test('stop finds runs that the status filter misses, and is calm about ones that just finished', async (t) => {
+  const runs = [makeRun(1, 1, { status: 'in_progress' }), makeRun(2, 1, { status: 'waiting' }), makeRun(3, 1)];
+  const lag: Route = (url, method) => {
+    if (method === 'POST') return { status: url.pathname.includes('/2/') ? 409 : 202, body: {} };
+    // Run 1 is in neither filtered list, and run 3 still counts as queued although it is done.
+    const status = url.searchParams.get('status');
+    if (status === 'in_progress') return { body: { workflow_runs: [] } };
+    return status === 'queued' ? { body: { workflow_runs: [makeRun(3, 1, { status: 'queued' })] } } : undefined;
+  };
+  const { url, calls } = await fakeGitHub(t, routes(runs, {}, lag));
+  const r = await cli(['stop', '--repo', 'me/app', '--yes'], tempDir(t), { GITHUB_API_URL: url, GITHUB_TOKEN: 't' });
+  assert.match(r.out, /cancel 2 of 2/);
+  assert.equal(r.code, 0);
+  assert.deepEqual(calls.filter((c) => c.startsWith('POST')).map((c) => /runs\/(\d+)/.exec(c)![1]).sort(), ['1', '2']);
 });
 
 test('the command line explains itself', async (t) => {

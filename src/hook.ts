@@ -1,5 +1,5 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { type Config, loadConfig } from './config.ts';
 import { expectedCost } from './estimate.ts';
 import { defaultBranch, git, originSlug, repoRoot, stateDir, tryGit } from './git.ts';
@@ -29,12 +29,33 @@ export function hookPath(cwd: string): string {
   return resolve(cwd, git(cwd, 'rev-parse', '--git-path', 'hooks'), 'pre-push');
 }
 
-const COMMAND = 'node "$(git rev-parse --git-common-dir)/pushfuse/pushfuse.mjs" pre-push "$@"';
-const HOOK = `#!/bin/sh\n${MARK}\nexec ${COMMAND}\n`;
+const BUNDLE = '"$(git rev-parse --git-common-dir)/pushfuse/pushfuse.mjs"';
+/** The hook lets the push through when pushfuse or Node is missing, as in a desktop Git app with a short PATH. */
+const HOOK = `#!/bin/sh
+${MARK}
+fuse=${BUNDLE}
+[ -f "$fuse" ] || exit 0
+if ! command -v node >/dev/null 2>&1; then
+  echo "pushfuse: could not find node, so this push was not checked" >&2
+  exit 0
+fi
+exec node "$fuse" pre-push "$@"
+`;
+/** The same for people who add it to a hook of their own. */
+const LINE = `fuse=${BUNDLE}; [ ! -f "$fuse" ] || node "$fuse" pre-push "$@" || exit 1`;
 
-export type ArmResult = { ok: true; path: string } | { ok: false; path: string; line: string };
+/** The real path of a file that may not exist yet. */
+function realish(path: string): string {
+  let dir = dirname(path);
+  while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
+  return join(realpathSync(dir), relative(dir, path));
+}
 
-/** Install the push hook. Another tool's hook is never overwritten. */
+export type ArmResult = { ok: true; path: string } | { ok: false; path: string; line: string; shared: boolean };
+
+const inside = (dir: string, path: string): boolean => !relative(dir, path).startsWith('..') && !isAbsolute(relative(dir, path));
+
+/** Install the push hook. Another tool's hook is never overwritten, and a hooks folder shared by many repositories is left alone. */
 export function arm(cwd: string, bundle: string): ArmResult {
   const dir = stateDir(cwd);
   mkdirSync(dir, { recursive: true });
@@ -42,8 +63,10 @@ export function arm(cwd: string, bundle: string): ArmResult {
   if (resolve(bundle) !== copy) copyFileSync(bundle, copy);
 
   const path = hookPath(cwd);
-  if (existsSync(path) && !readFileSync(path, 'utf8').includes(MARK)) {
-    return { ok: false, path, line: `${COMMAND} || exit 1` };
+  const shared = !inside(realpathSync(dirname(dir)), realish(path)) && !inside(realpathSync(repoRoot(cwd)), realish(path));
+  if (shared || (existsSync(path) && !readFileSync(path, 'utf8').includes(MARK))) {
+    // Husky writes its own files in .husky/_ and reads yours from .husky.
+    return { ok: false, path: path.replace(/([\\/]\.husky)[\\/]_(?=[\\/])/, '$1'), line: LINE, shared };
   }
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, HOOK);

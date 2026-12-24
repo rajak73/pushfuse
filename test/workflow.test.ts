@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { burstCost, expectedCost, lowestCost, worstCost } from '../src/estimate.ts';
+import { burstCost, expectedCost, history, plainName, lowestCost, worstCost } from '../src/estimate.ts';
 import { priceRunner } from '../src/pricing.ts';
 import { cancelsOldRuns, expandMatrix, jobsForPush } from '../src/workflow.ts';
 import { wf } from './helpers.ts';
@@ -129,6 +129,23 @@ test('knows when a new push cancels the old run', () => {
   assert.equal(group('ci', "${{ github.event_name == 'push' }}"), false);
   assert.equal(cancelsOldRuns('ci', on), false);
   assert.equal(cancelsOldRuns({ group: '${{ github.head_ref || github.run_id }}', 'cancel-in-progress': true }, { ...on, 'github.head_ref': '' }), false);
+});
+
+test('finds the run times of jobs with a matrix value in the name, and of called workflows', () => {
+  assert.equal(plainName('call (1) / test (ubuntu-latest, 22)'), 'call / test');
+  const seen = {
+    'a.yml::Test on ubuntu': { average: 10, longest: 20, runs: 1 },
+    'a.yml::Test on macos': { average: 40, longest: 50, runs: 2 },
+    'a.yml::call / inner': { average: 7, longest: 8, runs: 1 },
+  };
+  assert.deepEqual(history(seen, 'a.yml', ['Test on ${{ matrix.os }}']), { average: 30, longest: 50, runs: 3 });
+  assert.equal(history(seen, 'b.yml', ['Test on ${{ matrix.os }}']), undefined);
+  assert.equal(history(seen, undefined, ['inner'])?.longest, 8);
+  const list = jobs(
+    'on: push\njobs: { call: { uses: ./.github/workflows/w1.yml } }',
+    'on: workflow_call\njobs: { inner: { name: "In (${{ matrix.n }})", runs-on: ubuntu-latest, strategy: { matrix: { n: [1, 2] } }, steps: [] } }',
+  );
+  near(expectedCost(list, { durations: { '.github/workflows/w0.yml::call / In': { average: 12, longest: 12, runs: 1 } } }), 2 * 12 * 0.006);
 });
 
 test('a burst bills cancelled runs only until the next push', () => {

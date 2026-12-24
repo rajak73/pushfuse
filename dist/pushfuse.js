@@ -7468,9 +7468,29 @@ function priceRunner(labels) {
 var billedMinutes = (minutes) => minutes <= 0 ? 0 : Math.max(1, Math.ceil(minutes));
 
 // src/estimate.ts
+var plainName = (name2) => name2.split(" / ").map((part) => part.replace(/ \([^()]*\)$/, "")).join(" / ");
+function history(durations, path, names) {
+  const literal = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const name2 of names) {
+    const pattern = plainName(name2).split(/\$\{\{.*?\}\}/).map(literal).join(".*");
+    const re = new RegExp(`^${path === void 0 ? "(?:.* / )?" : ""}${pattern}$`);
+    const hits = Object.entries(durations).filter(([key]) => {
+      const at = key.indexOf("::");
+      return (path === void 0 || key.slice(0, at) === path) && re.test(key.slice(at + 2));
+    }).map(([, seen]) => seen);
+    if (hits.length === 0) continue;
+    const runs = hits.reduce((n, h) => n + h.runs, 0);
+    return {
+      average: hits.reduce((n, h) => n + h.average * h.runs, 0) / runs,
+      longest: Math.max(...hits.map((h) => h.longest)),
+      runs
+    };
+  }
+  return void 0;
+}
 var rate = (job, o) => o.publicRepo && job.runner.standard ? 0 : job.runner.usdPerMinute;
 function expectedMinutes(job, o) {
-  const seen = o.durations?.[`${job.workflow}::${job.jobName}`] ?? o.durations?.[`${job.workflow}::${job.jobId}`];
+  const seen = history(o.durations ?? {}, job.startedBy, [job.fullName]);
   return Math.min(job.timeout, seen?.average ?? o.assumeMinutes ?? 5);
 }
 var isMeasured = (o) => Object.keys(o.durations ?? {}).length > 0;
@@ -7868,7 +7888,7 @@ function runnerLabels(raw, ctx) {
     return v === UNKNOWN || v === null ? String(l) : String(v);
   });
 }
-function expandJobs(wf, event, ctx, repo, cancelled, maybeCaller, depth) {
+function expandJobs(wf, event, ctx, repo, cancelled, maybeCaller, parents) {
   const wfCancelled = cancelled || cancelsOldRuns(wf.concurrency, ctx);
   const skipped = /* @__PURE__ */ new Set();
   const out = [];
@@ -7891,21 +7911,21 @@ function expandJobs(wf, event, ctx, repo, cancelled, maybeCaller, depth) {
       const jobCtx = { ...ctx };
       flatten("matrix", combo, jobCtx);
       const stopped = wfCancelled || cancelsOldRuns(job.concurrency, jobCtx);
-      const title = typeof job.name === "string" && !job.name.includes("${{") ? job.name : jobId;
+      const names = [...parents.names, typeof job.name === "string" ? job.name : jobId];
       const maybe = maybeCaller || condition(job.if, jobCtx) === UNKNOWN;
       if (condition(job.if, jobCtx) === false) continue;
-      const common = { workflow: wf.path, jobId, jobName: title, event, cancelledByNewerPush: stopped, maybe };
+      const common = { workflow: wf.path, startedBy: parents.path, jobId, fullName: names.join(" / "), event, cancelledByNewerPush: stopped, maybe };
       if (typeof job.uses === "string") {
         const local = /^[.$]\/(\.github\/workflows\/[^@]+)$/.exec(job.uses)?.[1];
         const target = local && repo.workflows.find((w) => w.path === posix.normalize(local));
-        if (target && depth < 10) {
+        if (target && names.length < 10) {
           const inner = { ...jobCtx };
           const inputs = normaliseOn(target.on).workflow_call?.inputs;
           if (isDict(inputs)) {
             for (const [k, v] of Object.entries(inputs)) if (isDict(v)) flatten(`inputs.${k.toLowerCase()}`, v.default, inner);
           }
           if (isDict(job.with)) for (const [k, v] of Object.entries(job.with)) inner[`inputs.${k.toLowerCase()}`] = resolve(v, jobCtx);
-          out.push(...expandJobs(target, event, inner, repo, stopped, maybe, depth + 1));
+          out.push(...expandJobs(target, event, inner, repo, stopped, maybe, { path: parents.path, names }));
         } else {
           const runner2 = { ...priceRunner(["ubuntu-latest"]), label: job.uses, guessed: true };
           out.push({ ...common, runner: runner2, timeout: runner2.defaultTimeout, timeoutSet: false, external: true });
@@ -7929,7 +7949,7 @@ function jobsForPush(repo, scenario, options = {}) {
   for (const wf of repo.workflows) for (const event of eventsFor(wf.on, scenario)) queue.push({ wf, event });
   for (let next = queue.shift(); next; next = queue.shift()) {
     const { wf, event } = next;
-    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, false, false, 0);
+    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, false, false, { path: wf.path, names: [] });
     out.push(...jobs);
     if (jobs.length === 0 || started.has(wf.name)) continue;
     started.add(wf.name);
@@ -8005,8 +8025,10 @@ var without = (job, key) => Object.fromEntries(Object.entries(job).filter(([k]) 
 // src/fix.ts
 var GROUP = "${{ github.workflow }}-${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.run_id || github.ref }}";
 var PUSH_TYPES = ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"];
-function timeoutFor(wf, id, name2, durations, fallback) {
-  const seen = durations[`${wf}::${name2}`] ?? durations[`${wf}::${id}`];
+function timeoutFor(wf, id, durations, fallback) {
+  const name2 = wf.jobs[id]?.name;
+  const called = normaliseOn(wf.on).workflow_call !== void 0;
+  const seen = history(durations, called ? void 0 : wf.path, [typeof name2 === "string" ? name2 : id]);
   return seen ? Math.min(360, Math.max(10, Math.ceil(seen.longest * 2 / 5) * 5)) : fallback;
 }
 function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
@@ -8045,7 +8067,7 @@ function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
       notes.push(`job "${id}" is written on one line, so add timeout-minutes by hand`);
       continue;
     }
-    const minutes = timeoutFor(path, id, typeof job.name === "string" ? job.name : id, durations, fallbackTimeout);
+    const minutes = timeoutFor(wf, id, durations, fallbackTimeout);
     edits.push({
       line: runsOn.endLine + 1,
       added: [`${runsOn.indent}timeout-minutes: ${minutes}`],
@@ -8143,7 +8165,6 @@ var GitHub = class {
   async runsSince(since, filter = {}) {
     const query = new URLSearchParams({ per_page: "100", created: `>=${since.toISOString().slice(0, 19)}Z` });
     if (filter.branch) query.set("branch", filter.branch);
-    if (filter.status) query.set("status", filter.status);
     const out = [];
     for (let page = 1; page <= 10; page++) {
       query.set("page", String(page));
@@ -8152,6 +8173,19 @@ var GitHub = class {
       if (runs.length < 100) break;
     }
     return out;
+  }
+  /**
+   * Every run that has not finished. GitHub's status filter lags: a run on its way from queued to running can be
+   * missing from both lists. So look at the newest runs without a filter too, and trust what that says.
+   */
+  async activeRuns() {
+    const page = async (query) => (await this.json(`/actions/runs?per_page=100${query}`)).workflow_runs;
+    const lists = await Promise.all([
+      ...["queued", "in_progress", "waiting", "pending", "requested"].map((status) => page(`&status=${status}`)),
+      ...[3, 2, 1].map((n) => page(`&page=${n}`))
+    ]);
+    const byId = new Map(lists.flat().map((run) => [run.id, run]));
+    return [...byId.values()].filter((run) => run.status !== "completed").sort((a, b) => b.id - a.id);
   }
   /** Jobs of every attempt, because re-runs are billed too. */
   async jobs(runId) {
@@ -8164,7 +8198,11 @@ var GitHub = class {
     return out;
   }
   async cancel(runId) {
-    await (await this.request(`/actions/runs/${runId}/cancel`, { method: "POST" })).body?.cancel();
+    try {
+      await (await this.request(`/actions/runs/${runId}/cancel`, { method: "POST" })).body?.cancel();
+    } catch (e) {
+      if (!(e instanceof GitHubError && e.status === 409)) throw e;
+    }
   }
   async labels(issue) {
     return (await this.json(`/issues/${issue}/labels?per_page=100`)).map((l) => l.name);
@@ -8203,7 +8241,7 @@ function learnDurations(runs) {
     for (const j of jobs) {
       if (!j.started_at || !j.completed_at || j.conclusion !== "success" && j.conclusion !== "failure") continue;
       const minutes = Math.max(0, minutesBetween(j.started_at, Date.parse(j.completed_at)));
-      const key = `${run.path.split("@")[0]}::${j.name.replace(/ \([^()]*\)$/, "")}`;
+      const key = `${run.path.split("@")[0]}::${plainName(j.name)}`;
       const d = out[key] ??= { average: 0, longest: 0, runs: 0 };
       d.average = (d.average * d.runs + minutes) / (d.runs + 1);
       d.longest = Math.max(d.longest, minutes);
@@ -8274,8 +8312,8 @@ function guardWorkflow(wf) {
 var guardRepo = (repo) => repo.workflows.map(guardWorkflow);
 
 // src/hook.ts
-import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { dirname, join as join4, resolve as resolve3 } from "node:path";
+import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync4, realpathSync, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname, isAbsolute, join as join4, relative, resolve as resolve3 } from "node:path";
 
 // src/ledger.ts
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync as readFileSync3, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -8389,19 +8427,33 @@ var detectAgent = (env) => AGENTS.find(([v]) => env[v])?.[1];
 function hookPath(cwd2) {
   return resolve3(cwd2, git(cwd2, "rev-parse", "--git-path", "hooks"), "pre-push");
 }
-var COMMAND = 'node "$(git rev-parse --git-common-dir)/pushfuse/pushfuse.mjs" pre-push "$@"';
+var BUNDLE = '"$(git rev-parse --git-common-dir)/pushfuse/pushfuse.mjs"';
 var HOOK = `#!/bin/sh
 ${MARK}
-exec ${COMMAND}
+fuse=${BUNDLE}
+[ -f "$fuse" ] || exit 0
+if ! command -v node >/dev/null 2>&1; then
+  echo "pushfuse: could not find node, so this push was not checked" >&2
+  exit 0
+fi
+exec node "$fuse" pre-push "$@"
 `;
+var LINE = `fuse=${BUNDLE}; [ ! -f "$fuse" ] || node "$fuse" pre-push "$@" || exit 1`;
+function realish(path) {
+  let dir = dirname(path);
+  while (!existsSync2(dir) && dirname(dir) !== dir) dir = dirname(dir);
+  return join4(realpathSync(dir), relative(dir, path));
+}
+var inside = (dir, path) => !relative(dir, path).startsWith("..") && !isAbsolute(relative(dir, path));
 function arm(cwd2, bundle) {
   const dir = stateDir(cwd2);
   mkdirSync2(dir, { recursive: true });
   const copy = join4(dir, "pushfuse.mjs");
   if (resolve3(bundle) !== copy) copyFileSync(bundle, copy);
   const path = hookPath(cwd2);
-  if (existsSync2(path) && !readFileSync4(path, "utf8").includes(MARK)) {
-    return { ok: false, path, line: `${COMMAND} || exit 1` };
+  const shared = !inside(realpathSync(dirname(dir)), realish(path)) && !inside(realpathSync(repoRoot(cwd2)), realish(path));
+  if (shared || existsSync2(path) && !readFileSync4(path, "utf8").includes(MARK)) {
+    return { ok: false, path: path.replace(/([\\/]\.husky)[\\/]_(?=[\\/])/, "$1"), line: LINE, shared };
   }
   mkdirSync2(dirname(path), { recursive: true });
   writeFileSync2(path, HOOK);
@@ -8500,7 +8552,7 @@ async function fetchHistory(gh, since, maxRuns = 1e3) {
   return mapLimit(runs, 10, async (run) => ({ run, jobs: await gh.jobs(run.id) }));
 }
 var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ?? ""}`;
-function buildReport(history, publicRepo, now) {
+function buildReport(history2, publicRepo, now) {
   const total2 = { minutes: 0, usd: 0 };
   const outdated = { minutes: 0, usd: 0 };
   const groups = { branches: /* @__PURE__ */ new Map(), workflows: /* @__PURE__ */ new Map(), actors: /* @__PURE__ */ new Map() };
@@ -8510,7 +8562,7 @@ function buildReport(history, publicRepo, now) {
   };
   const replacedAt = /* @__PURE__ */ new Map();
   const newest = /* @__PURE__ */ new Map();
-  for (const { run } of [...history].sort((a, b) => Date.parse(b.run.created_at) - Date.parse(a.run.created_at))) {
+  for (const { run } of [...history2].sort((a, b) => Date.parse(b.run.created_at) - Date.parse(a.run.created_at))) {
     const key = `${run.path}|${run.event}|${branchKey(run)}`;
     const later = newest.get(key);
     const at = Date.parse(run.created_at);
@@ -8518,7 +8570,7 @@ function buildReport(history, publicRepo, now) {
     if (next !== void 0 && (run.event === "push" || run.event.startsWith("pull_request"))) replacedAt.set(run.id, next);
     newest.set(key, { sha: run.head_sha, at, next });
   }
-  for (const { run, jobs } of history) {
+  for (const { run, jobs } of history2) {
     const bill = { minutes: 0, usd: 0 };
     for (const job of jobs) {
       const b = billJob(job, publicRepo, now);
@@ -8539,7 +8591,7 @@ function buildReport(history, publicRepo, now) {
   }
   const sorted = (m) => [...m.values()].sort((a, b) => b.usd - a.usd || b.minutes - a.minutes);
   return {
-    runs: history.length,
+    runs: history2.length,
     total: total2,
     outdated,
     branches: sorted(groups.branches),
@@ -8796,7 +8848,11 @@ function runArm() {
   if (!bundle.endsWith("js")) throw new UserError('build first with "npm run build", then run dist/pushfuse.js');
   const result = arm(cwd, bundle);
   if (!result.ok) {
-    print(yellow("This repository already has a pre-push hook, and pushfuse did not change it."));
+    print(
+      yellow(
+        result.shared ? "Your git hooks are in a folder that other repositories may share, so pushfuse did not change it." : "This repository already has a pre-push hook, and pushfuse did not change it."
+      )
+    );
     print(`Add this line to ${result.path}, before anything that reads standard input:
 
   ${result.line}
@@ -8859,9 +8915,9 @@ async function runReport() {
   const days = number("days", 7);
   const now = Date.now();
   const publicRepo = opt.public ?? await gh.isPublic();
-  const history = await fetchHistory(gh, new Date(now - days * 864e5));
-  const r = buildReport(history, false, now);
-  if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history));
+  const history2 = await fetchHistory(gh, new Date(now - days * 864e5));
+  const r = buildReport(history2, false, now);
+  if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history2));
   if (opt.json) {
     print(JSON.stringify({ repository: slug, days, publicRepo, ...r }, null, 2));
     return;
@@ -8882,14 +8938,13 @@ ${bold(title)}`);
   section("By branch", r.branches);
   section("By workflow", r.workflows);
   section("By who started it", r.actors);
-  if (history.length >= 1e3) print(yellow("\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days."));
+  if (history2.length >= 1e3) print(yellow("\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days."));
   print(dim(`
 Worked out from job times and prices checked ${PRICES_CHECKED_ON}. GitHub's invoice has the final word.`));
 }
 async function runStop() {
   const { gh, slug } = client();
-  const week = new Date(Date.now() - 7 * 864e5);
-  const runs = (await Promise.all(["in_progress", "queued"].map((status) => gh.runsSince(week, { status })))).flat();
+  const runs = await gh.activeRuns();
   if (runs.length === 0) {
     print(`Nothing is running in ${slug}.`);
     return;

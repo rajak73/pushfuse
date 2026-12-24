@@ -6,7 +6,7 @@ import { usd } from './limits.ts';
 
 interface Event {
   number?: number;
-  repository?: { private?: boolean };
+  repository?: { private?: boolean; default_branch?: string };
   pull_request?: { number: number; head: { sha: string; ref: string; repo: { full_name: string } | null } };
 }
 
@@ -22,16 +22,16 @@ function limit(name: string, fallback: number): number {
   return n;
 }
 
-function finish(result: GateResult, limits: typeof DEFAULTS.limits, publicRepo: boolean, note = ''): void {
-  const { usage, reason } = result;
+function finish(result: GateResult, publicRepo: boolean, note = ''): void {
+  const { usage, reason, limits } = result;
   const rows = [
     '| | Used | Limit |',
     '|---|---:|---:|',
-    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${limits.pushesPerHour} |`,
+    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${Number.isFinite(limits.pushesPerHour) ? limits.pushesPerHour : 'none'} |`,
     ...(publicRepo
       ? []
       : [
-          `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${usd(limits.usdPerBranchPerDay)} |`,
+          `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${Number.isFinite(limits.usdPerBranchPerDay) ? usd(limits.usdPerBranchPerDay) : 'none'} |`,
           `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`,
         ]),
   ];
@@ -62,16 +62,18 @@ async function main(): Promise<void> {
     headRepository: pr?.head.repo?.full_name ?? slug,
     sha: pr?.head.sha ?? env.GITHUB_SHA!,
     limits,
+    // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
+    defaultBranch: pr ? undefined : event.repository?.default_branch,
     publicRepo,
   });
 
   const label = input('override-label');
   if (result.reason && label && pr && (await gh.labels(pr.number)).includes(label)) {
     console.log(`::warning title=pushfuse::${escape(`Over the limit (${result.reason}), but the "${label}" label lets it through.`)}`);
-    finish({ usage: result.usage }, limits, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
+    finish({ usage: result.usage, limits: result.limits }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
     return;
   }
-  finish(result, limits, publicRepo);
+  finish(result, publicRepo);
   if (result.reason) {
     const help = label && pr ? ` To run it anyway, add the "${label}" label and re-run this job.` : '';
     console.log(`::error title=Fuse blown::${escape(`Stopped because ${result.reason}.${help}`)}`);

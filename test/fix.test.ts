@@ -74,6 +74,12 @@ test('uses twice the longest run when there is history', () => {
   assert.match(fixWorkflow(wf(CI), seen).text, /# cheap\n    timeout-minutes: 45\n/);
 });
 
+test('does not cut off a long job whose name holds a matrix value', () => {
+  const text = 'on: push\njobs:\n  a:\n    name: Build ${{ matrix.os }}\n    runs-on: ubuntu-latest\n    steps: []\n';
+  const seen = { '.github/workflows/ci.yml::Build linux': { average: 40, longest: 55, runs: 3 } };
+  assert.match(fixWorkflow(wf(text), seen).text, /timeout-minutes: 110\n/);
+});
+
 test('leaves the risky cases to a person', () => {
   const job = 'runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps: []';
   const notes = (text: string) => {

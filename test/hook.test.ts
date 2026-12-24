@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import { parseConfig } from '../src/config.ts';
@@ -116,9 +116,51 @@ test('never overwrites or removes a hook it did not write', async (t) => {
   chmodSync(hook, 0o755);
   const arm = await cli(['arm'], work);
   assert.equal(arm.code, 1);
-  assert.match(arm.out, /pushfuse\.mjs" pre-push "\$@" \|\| exit 1/);
+  assert.match(arm.out, /node "\$fuse" pre-push "\$@" \|\| exit 1/);
   await cli(['disarm'], work);
   assert.equal(readFileSync(hook, 'utf8'), '#!/bin/sh\nexit 0\n');
+});
+
+test('leaves a hooks folder alone that other repositories share', async (t) => {
+  const { work, git } = gitRepo(t, { '.github/workflows/ci.yml': WORKFLOW });
+  const shared = join(work, '..', 'hooks');
+  git('config', 'core.hooksPath', shared);
+  const arm = await cli(['arm'], work);
+  assert.equal(arm.code, 1);
+  assert.match(arm.out, /other repositories may share/);
+  assert.equal(existsSync(join(shared, 'pre-push')), false);
+});
+
+test('points husky users at their own file', async (t) => {
+  const { work, git } = gitRepo(t, { '.github/workflows/ci.yml': WORKFLOW, '.husky/_/pre-push': '#!/bin/sh\n' });
+  git('config', 'core.hooksPath', '.husky/_');
+  assert.match((await cli(['arm'], work)).out, /Add this line to \S+[\\/]\.husky[\\/]pre-push,/);
+});
+
+test('the line for other hooks works, and is harmless without pushfuse', async (t) => {
+  const { work, git } = gitRepo(t, { '.github/workflows/ci.yml': WORKFLOW, '.pushfuse.yml': 'limits: { pushes-per-hour: 0 }' });
+  const hook = join(work, '.git/hooks/pre-push');
+  writeFileSync(hook, '#!/bin/sh\n');
+  chmodSync(hook, 0o755);
+  const line = /^ {2}(fuse=.*)$/m.exec((await cli(['arm'], work)).out)![1]!;
+  writeFileSync(hook, `#!/bin/sh\n${line}\n`);
+  git('commit', '-q', '--allow-empty', '-m', 'x');
+  assert.match((await run('git', ['push', 'origin', 'main'], work)).err, /stopped/);
+  renameSync(join(work, '.git/pushfuse'), join(work, '.git/gone'));
+  assert.equal((await run('git', ['push', 'origin', 'main'], work)).code, 0);
+});
+
+test('lets the push through when node or pushfuse is missing', async (t) => {
+  const { work, git, commitAndPush } = await armed(t, 'limits: { pushes-per-hour: 0 }');
+  const bin = join(work, '..', 'bin');
+  mkdirSync(bin);
+  for (const tool of ['git', 'sh']) symlinkSync(execFileSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim(), join(bin, tool));
+  const noNode = await commitAndPush({ PATH: bin });
+  assert.equal(noNode.code, 0, noNode.err);
+  assert.match(noNode.err, /could not find node/);
+  renameSync(join(work, '.git/pushfuse'), join(work, '.git/gone'));
+  git('commit', '-q', '--allow-empty', '-m', 'x');
+  assert.equal((await run('git', ['push', 'origin', 'HEAD'], work)).code, 0);
 });
 
 test('disarm removes its own hook', async (t) => {

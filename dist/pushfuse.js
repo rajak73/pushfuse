@@ -7370,6 +7370,7 @@ var require_dist = __commonJS({
 // src/cli.ts
 import { readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join5 } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -8680,6 +8681,7 @@ var clip = (s, max) => s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
 // src/cli.ts
 var HELP = `${bold("pushfuse")}: a fuse for your CI bill
 
+  ${bold("init")}     Scan, then fix, guard and arm in one go. Asks before it changes anything.
   ${bold("scan")}     What one push can cost, and what makes it expensive. Works offline.
   ${bold("fix")}      Add missing time limits and stop outdated runs. Shows the change first.
   ${bold("arm")}      Install a git hook that stops pushes once a limit is reached.
@@ -8695,13 +8697,18 @@ Options
   --pushes <n>        scan: pushes a day for the agent estimate (default 50)
   --gap <minutes>     scan: time between two pushes (default 5)
   --max-usd <n>       scan: exit with 1 when the worst case for one push is higher
-  --timeout <n>       fix: time limit for jobs we have no history for (default 30)
-  --write             fix, guard: change the files
+  --timeout <n>       fix, init: time limit for jobs we have no history for (default 30)
+  --write             fix, guard: change the files. init: do it without asking
   --repo <owner/name> report, stop: another repository (default: origin)
   --days <n>          report: how far back to look (default 7)
   --public            Price standard runners at $0, as GitHub does for public repositories
-  --yes               stop: really cancel
+  --yes               stop: really cancel. init: do it without asking
   --json              scan, report: print JSON
+
+Exit codes
+  0  done
+  1  over a limit (a stopped push, or scan --max-usd), or something is left for you to do
+  2  the command could not run, for example outside a git repository
 `;
 var UserError = class extends Error {
 };
@@ -8746,7 +8753,7 @@ var needGit = () => {
 var ledger = () => new Ledger(stateDir(cwd));
 var count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 var print = (s = "") => console.log(s);
-function runScan() {
+function runScan(next = true) {
   const root = repoRoot(cwd);
   const repo = loadRepo(root);
   if (repo.workflows.length === 0 && repo.errors.length === 0) {
@@ -8777,7 +8784,7 @@ function runScan() {
   const target = branch === base ? `to ${base}` : "to a branch with an open pull request";
   print();
   const maybe = jobs.filter((j) => j.maybe).length;
-  print(bold(`One push ${target} starts ${maybe ? "up to " : ""}${jobs.length} job${jobs.length === 1 ? "" : "s"}.`));
+  print(bold(`One push ${target} starts ${maybe ? "up to " : ""}${count(jobs.length, "job")}.`));
   if (maybe) print(dim(`${maybe} of them may be skipped, depending on conditions that are only known at run time.`));
   print();
   if (publicRepo && perPush.worst === 0) {
@@ -8799,16 +8806,18 @@ ${bold("What makes it expensive")}`);
   if (result.findings.length > shown.length) print(dim(`  and ${result.findings.length - shown.length} more, see --json`));
   for (const e of repo.errors) print(`  ${yellow("SKIP")}  ${e.path}: ${e.message}`);
   print();
-  if (result.findings.some((f) => f.fixable)) print(`Next: ${bold("pushfuse fix")} shows a repair, and ${bold("pushfuse arm")} stops runaway pushes.`);
-  else print(`Next: ${bold("pushfuse arm")} stops runaway pushes.`);
+  if (next && result.findings.some((f) => f.fixable)) print(`Next: ${bold("pushfuse fix")} shows a repair, and ${bold("pushfuse arm")} stops runaway pushes.`);
+  else if (next) print(`Next: ${bold("pushfuse arm")} stops runaway pushes.`);
   if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "pushfuse report" once to use your real run times.`));
   if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
 }
-function runFix() {
+function planFixes(repo) {
   const timeout = number("timeout", 30);
   if (timeout < 1) throw new UserError("--timeout should be at least 1");
-  const fixes = fixRepo(loadRepo(repoRoot(cwd)), inGit() ? ledger().durations() : {}, timeout);
-  showEdits(fixes, "fix", "Nothing to fix.", "Check that no job needs longer than its new limit, then commit.");
+  return fixRepo(repo, inGit() ? ledger().durations() : {}, timeout);
+}
+function runFix() {
+  showEdits(planFixes(loadRepo(repoRoot(cwd))), "fix", "Nothing to fix.", "Check that no job needs longer than its new limit, then commit.");
 }
 function runGuard() {
   showEdits(
@@ -8818,8 +8827,7 @@ function runGuard() {
     `Commit it, then make "fuse" a required check, because GitHub lets skipped jobs through.`
   );
 }
-function showEdits(fixes, command, nothing, next) {
-  const changed = fixes.filter((f) => f.edits.length);
+function printEdits(fixes) {
   for (const f of fixes) {
     if (!f.edits.length && !f.notes.length) continue;
     print(bold(f.path));
@@ -8830,15 +8838,62 @@ function showEdits(fixes, command, nothing, next) {
     for (const n of f.notes) print(yellow(`  not changed: ${n}`));
     print();
   }
+  return fixes.filter((f) => f.edits.length);
+}
+var save = (files) => {
+  for (const f of files) writeFileSync3(join5(repoRoot(cwd), f.path), f.text);
+};
+function showEdits(fixes, command, nothing, next) {
+  const changed = printEdits(fixes);
   if (changed.length === 0) {
     print(nothing);
     return;
   }
-  const files = `${changed.length} file${changed.length === 1 ? "" : "s"}`;
+  const files = count(changed.length, "file");
   if (opt.write) {
-    for (const f of changed) writeFileSync3(join5(repoRoot(cwd), f.path), f.text);
+    save(changed);
     print(green(`Changed ${files}.`) + ` ${next}`);
   } else print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
+}
+async function agree(question) {
+  if (opt.yes || opt.write) return true;
+  if (!process.stdin.isTTY) return false;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return /^y(es)?$/i.test((await rl.question(`${question} [y/N] `)).trim());
+  } catch {
+    print();
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+async function runInit() {
+  needGit();
+  runScan(false);
+  const repo = loadRepo(repoRoot(cwd));
+  if (repo.workflows.length === 0) return;
+  const fixed = planFixes(repo);
+  const guarded = guardRepo({ ...repo, workflows: fixed.map((f) => parseWorkflow(f.path, f.text)) });
+  print();
+  for (const [title, edits] of [["Time limits and cancel rules", fixed], ["A fuse in front of your jobs", guarded]]) {
+    print(bold(title));
+    if (!printEdits(edits).length) print("  Nothing to add.\n");
+  }
+  const changed = guarded.filter((f, i) => f.text !== repo.workflows[i].text);
+  const files = count(changed.length, "file");
+  if (!await agree(changed.length ? `Change ${files} and install the push hook?` : "Install the push hook?")) {
+    print(`Nothing was changed. Run ${bold("pushfuse init --yes")} to make these changes.`);
+    return;
+  }
+  save(changed);
+  if (changed.length) print(green(`Changed ${files}.`));
+  runArm();
+  if (!changed.length) return;
+  const origin = tryGit(cwd, "remote", "get-url", "origin") ?? "";
+  const rules = origin.includes("github.com") ? ` at https://github.com/${parseSlug(origin)}/settings/rules` : "";
+  print("\nNext: commit and push the workflow changes.");
+  if (guarded.some((f) => f.edits.length)) print(`Then make "fuse" a required check${rules}, because GitHub lets skipped jobs through.`);
 }
 function runArm() {
   needGit();
@@ -8965,6 +9020,7 @@ Asked GitHub to cancel ${runs.length - failed.length} of ${runs.length}.`));
   }
 }
 var commands = {
+  init: runInit,
   scan: runScan,
   fix: runFix,
   arm: runArm,

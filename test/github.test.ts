@@ -140,9 +140,9 @@ test('a fork with the same branch name is counted apart', async (t) => {
 test('the report adds up jobs and finds what ran for nothing', () => {
   const now = Date.now();
   const history = [
-    // Replaced after 5 of its 20 minutes, so 15 were for nothing.
+    // Replaced 4.5 minutes into its 20, billed as 5, so 15 were for nothing. Exactly 5 would round up to 6 whenever the clock ticks between two timestamps.
     { run: makeRun(1, 60), jobs: [makeJob(60, 20), makeJob(60, 0, { conclusion: 'skipped' })] },
-    { run: makeRun(2, 55), jobs: [makeJob(55, 9.2, { labels: ['macos-latest'] })] },
+    { run: makeRun(2, 55.5), jobs: [makeJob(55, 9.2, { labels: ['macos-latest'] })] },
     // The same commit again is a re-run and not a newer push.
     { run: makeRun(3, 50, { head_sha: 'sha2' }), jobs: [makeJob(50, 3)] },
     { run: makeRun(4, 40, { head_branch: 'main', event: 'schedule', name: 'Nightly' }), jobs: [makeJob(40, 2, { labels: ['self-hosted'] })] },

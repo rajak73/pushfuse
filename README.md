@@ -1,5 +1,8 @@
 # pushfuse
 
+[![CI](https://github.com/rajak73/pushfuse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rajak73/pushfuse/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **A fuse for your CI bill.** Coding agents push all day, and every push can start your whole GitHub Actions pipeline. pushfuse tells you what one push can cost, and stops the pushes when a branch goes over its budget.
 
 ![pushfuse scan shows what one push can cost, then the hook stops an agent's push](docs/demo.svg)
@@ -11,12 +14,17 @@ In December 2026 a developer [reported a GitHub bill of about $35,000](https://n
 You need Node 22 or newer. Run this inside any repository that uses GitHub Actions:
 
 ```sh
-npx github:rajak73/pushfuse scan
+npx github:rajak73/pushfuse init
 ```
 
-It reads your workflow files and nothing else. It needs no token and no account, and sends nothing anywhere. Then:
+It shows what one push can cost, then every change it would make: time limits and cancel rules for your workflows, a `fuse` job in front of them, and a `pre-push` hook for this clone. Nothing changes until you say yes (or pass `--yes` in a script). Then commit the workflow changes and make `fuse` a required check.
+
+It reads your workflow files and nothing else. It needs no token and no account, and sends nothing anywhere.
+
+To take it one step at a time instead:
 
 ```sh
+npx github:rajak73/pushfuse scan    # what one push can cost, and why
 npx github:rajak73/pushfuse fix     # show the missing time limits and cancel rules
 npx github:rajak73/pushfuse arm     # stop runaway pushes from this clone
 npx github:rajak73/pushfuse guard   # show how to stop them on GitHub too
@@ -26,16 +34,20 @@ npx github:rajak73/pushfuse guard   # show how to stop them on GitHub too
 
 | Command | What you get |
 |---|---|
+| `init` | `scan`, `fix`, `guard` and `arm` in one go. It asks before it changes anything |
 | `scan` | How many jobs one push starts, what they cost, and what makes them expensive |
 | `fix` | Adds `timeout-minutes` and `concurrency` where they are missing. It only inserts lines, and only with `--write` |
 | `guard` | Puts the same limit in front of your jobs on GitHub. It only inserts lines, and only with `--write` |
 | `arm` | A `pre-push` hook that stops a push once the branch or repository is over its limit |
+| `disarm` | Removes the hook again |
 | `status` | What this clone has pushed in the last 24 hours |
 | `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
 | `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing |
 | `stop` | Cancels everything that is queued or running, for when it is already going wrong |
 
 `report` and `stop` need a token. They use `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login.
+
+Every command exits with 0 when it is done, 1 when something is over a limit or left for you to do (the message says what), and 2 when it could not run. So `pushfuse scan --max-usd 5` can fail a CI job.
 
 ### The hook stops the push, not the build
 

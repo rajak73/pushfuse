@@ -180,6 +180,24 @@ function contextFor(event: EventName, s: PushScenario, o: ExpandOptions): Contex
   return ctx;
 }
 
+/** A whole matrix reference can name a list or runner map that the scalar expression context leaves out. */
+function matrixRunner(raw: unknown, combo: Dict): unknown {
+  if (typeof raw !== 'string') return raw;
+  const path = /^\s*\$\{\{\s*matrix((?:\.[\w-]+|\['[^']+'\])+)\s*\}\}\s*$/i.exec(raw)?.[1];
+  if (!path) return raw;
+  let value: unknown = combo;
+  for (const part of path.matchAll(/\.([\w-]+)|\['([^']+)'\]/g)) {
+    if (!isDict(value)) return raw;
+    const name = (part[1] ?? part[2]!).toLowerCase();
+    const key = Object.keys(value).find((k) => k.toLowerCase() === name);
+    if (key === undefined) return raw;
+    value = value[key];
+  }
+  const labels = isDict(value) ? (value.labels ?? value.group) : value;
+  if (Array.isArray(labels) && labels.length && labels.every((label) => typeof label === 'string')) return value;
+  return isDict(value) && typeof labels === 'string' ? value : raw;
+}
+
 function runnerLabels(raw: unknown, ctx: Context): string[] {
   const labels = isDict(raw) ? (raw.labels ?? raw.group) : raw;
   return (Array.isArray(labels) ? labels : [labels]).map((l) => {
@@ -234,7 +252,7 @@ function expandJobs(wf: Workflow, event: EventName, ctx: Context, repo: Repo, ca
         continue;
       }
 
-      const runner = priceRunner(runnerLabels(job['runs-on'], jobCtx));
+      const runner = priceRunner(runnerLabels(matrixRunner(job['runs-on'], combo), jobCtx));
       const limit = resolve(job['timeout-minutes'], jobCtx);
       const minutes = typeof limit === 'number' ? limit : typeof limit === 'string' && limit ? Number(limit) : NaN;
       const timeoutSet = Number.isFinite(minutes);

@@ -7882,6 +7882,22 @@ function contextFor(event, s, o) {
   }
   return ctx;
 }
+function matrixRunner(raw, combo) {
+  if (typeof raw !== "string") return raw;
+  const path = /^\s*\$\{\{\s*matrix((?:\.[\w-]+|\['[^']+'\])+)\s*\}\}\s*$/i.exec(raw)?.[1];
+  if (!path) return raw;
+  let value = combo;
+  for (const part of path.matchAll(/\.([\w-]+)|\['([^']+)'\]/g)) {
+    if (!isDict(value)) return raw;
+    const name2 = (part[1] ?? part[2]).toLowerCase();
+    const key = Object.keys(value).find((k) => k.toLowerCase() === name2);
+    if (key === void 0) return raw;
+    value = value[key];
+  }
+  const labels = isDict(value) ? value.labels ?? value.group : value;
+  if (Array.isArray(labels) && labels.length && labels.every((label) => typeof label === "string")) return value;
+  return isDict(value) && typeof labels === "string" ? value : raw;
+}
 function runnerLabels(raw, ctx) {
   const labels = isDict(raw) ? raw.labels ?? raw.group : raw;
   return (Array.isArray(labels) ? labels : [labels]).map((l) => {
@@ -7933,7 +7949,7 @@ function expandJobs(wf, event, ctx, repo, cancelled, maybeCaller, parents) {
         }
         continue;
       }
-      const runner = priceRunner(runnerLabels(job["runs-on"], jobCtx));
+      const runner = priceRunner(runnerLabels(matrixRunner(job["runs-on"], combo), jobCtx));
       const limit = resolve(job["timeout-minutes"], jobCtx);
       const minutes = typeof limit === "number" ? limit : typeof limit === "string" && limit ? Number(limit) : NaN;
       const timeoutSet = Number.isFinite(minutes);
@@ -8606,7 +8622,8 @@ function scan(repo, o) {
   const jobs = jobsForPush(repo, o.scenario, o);
   const findings = [];
   const file = (path) => path.replace(".github/workflows/", "");
-  const byJob = Map.groupBy(jobs, (j) => `${j.workflow}::${j.jobId}`);
+  const hosted = jobs.filter((j) => !j.runner.selfHosted);
+  const byJob = Map.groupBy(hosted, (j) => `${j.workflow}::${j.jobId}`);
   for (const group of byJob.values()) {
     const j = group[0];
     const where = `${file(j.workflow)} \u203A ${j.jobId}`;
@@ -8614,7 +8631,6 @@ function scan(repo, o) {
       findings.push({ level: "info", where, problem: `runs a workflow from another repository (${j.runner.label}), so its cost is a guess`, fixable: false });
       continue;
     }
-    if (j.runner.selfHosted) continue;
     if (!j.timeoutSet) {
       const machines = group.length === 1 ? "" : ` on each of ${group.length} machines`;
       findings.push({

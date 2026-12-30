@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { burstCost, expectedCost, history, plainName, lowestCost, worstCost } from '../src/estimate.ts';
 import { priceRunner } from '../src/pricing.ts';
+import { scan } from '../src/scan.ts';
 import { cancelsOldRuns, expandMatrix, jobsForPush } from '../src/workflow.ts';
 import { wf } from './helpers.ts';
 
@@ -66,6 +67,68 @@ jobs:
   near(worstCost(list, { publicRepo: true }), 0);
   const seen = { '.github/workflows/w0.yml::lint': { average: 30, longest: 40, runs: 2 } };
   near(expectedCost(list, { assumeMinutes: 1, durations: seen }), 2 * (0.006 + 0.062 + 30 * 0.006));
+});
+
+test('prices a mixed runner matrix and counts only hosted machines in the timeout finding', () => {
+  for (const runners of ['[[self-hosted, linux, x64], ubuntu-latest]', '[ubuntu-latest, [self-hosted, linux, x64]]']) {
+    const workflow = wf(`
+on: push
+jobs:
+  test:
+    runs-on: \${{ matrix.runner }}
+    strategy: { matrix: { runner: ${runners} } }
+    steps: []
+`);
+    const result = scan({ workflows: [workflow], errors: [] }, { scenario: pr, pushes: 1, gap: 1 });
+    assert.equal(result.jobs.length, 2);
+    const self = result.jobs.find((job) => job.runner.selfHosted);
+    assert.equal(self?.runner.label, 'self-hosted, linux, x64');
+    assert.equal(self.runner.usdPerMinute, 0);
+    assert.equal(result.jobs.find((job) => !job.runner.selfHosted)?.runner.usdPerMinute, 0.006);
+    near(result.perPush.worst, 2.16);
+    const timeouts = result.findings.filter((f) => f.problem.includes('no timeout-minutes'));
+    assert.equal(timeouts.length, 1);
+    near(timeouts[0]!.usd!, 2.16);
+    assert.doesNotMatch(timeouts[0]!.problem, /each of/);
+    assert.ok(!result.findings.some((f) => f.problem.includes('guess')));
+  }
+});
+
+test('resolves include-only labels and nested runner maps just like literal runs-on', () => {
+  const list = jobs(`
+on: push
+jobs:
+  include:
+    runs-on: \${{ matrix.os }}
+    strategy: { matrix: { include: [{ os: [self-hosted, linux] }] } }
+  nested:
+    runs-on: \${{ matrix.Target.runner }}
+    strategy:
+      matrix:
+        target:
+          - runner: { group: builders, labels: [self-hosted, x64] }
+          - runner: { labels: windows-latest }
+  literal:
+    runs-on: { group: builders, labels: [self-hosted, x64] }
+`);
+  assert.equal(list[0]!.runner.selfHosted, true);
+  assert.deepEqual(list[1]!.runner, list[3]!.runner);
+  assert.equal(list[2]!.runner.usdPerMinute, 0.01);
+});
+
+test('leaves partial references and unsupported matrix values unresolved', () => {
+  const list = jobs(`
+on: push
+jobs:
+  partial:
+    runs-on: prefix-\${{ matrix.runner }}
+    strategy: { matrix: { runner: [[self-hosted, linux]] } }
+  unsupported:
+    runs-on: \${{ matrix.runner }}
+    strategy: { matrix: { runner: [{ other: abc }, [self-hosted, 1]] } }
+`);
+  assert.equal(list.length, 3);
+  assert.ok(list.every((job) => job.runner.guessed && !job.runner.selfHosted));
 });
 
 test('leaves out jobs that a condition rules out, and the jobs that need them', () => {

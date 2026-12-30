@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fixWorkflow } from '../src/fix.ts';
 import { cancelsOldRuns } from '../src/workflow.ts';
-import { wf } from './helpers.ts';
+import { cli, gitRepo, wf } from './helpers.ts';
 
 const CI = `name: CI
 on: [push, pull_request]
@@ -93,4 +95,24 @@ test('leaves the risky cases to a person', () => {
   assert.match(notes('on: workflow_dispatch\njobs:\n  a: { runs-on: ubuntu-latest, steps: [] }\n'), /by hand/);
   assert.equal(notes(`on: { push: { branches: [main] } }\njobs:\n  a:\n    ${job}\n`), '');
   assert.equal(notes(`on: { push: { tags: ['v*'] } }\njobs:\n  a:\n    ${job}\n`), '');
+});
+
+test('fix leaves an unsafe workflow alone and changes the other files', async (t) => {
+  const unsafe = `on: pull_request
+jobs:
+  a:
+    ? runs-on
+    : ubuntu-latest
+    steps: []
+`;
+  const { work } = gitRepo(t, {
+    '.github/workflows/a.yml': unsafe,
+    '.github/workflows/b.yml': CI,
+  });
+  const r = await cli(['fix', '--write'], work);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /a\.yml[\s\S]*not changed: .*safely/);
+  assert.match(r.out, /Changed 1 file\./);
+  assert.equal(readFileSync(join(work, '.github/workflows/a.yml'), 'utf8'), unsafe);
+  assert.match(readFileSync(join(work, '.github/workflows/b.yml'), 'utf8'), /timeout-minutes: 30/);
 });

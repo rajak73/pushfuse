@@ -16,6 +16,19 @@ export interface FileFix {
   notes: string[];
 }
 
+/** A proposed edit failed validation; the original file is still safe to use. */
+class UnsafeEditError extends Error {}
+
+/** Keep processing other workflows when a proposed edit cannot be proved safe. */
+export function editSafely(wf: Workflow, run: () => FileFix): FileFix {
+  try {
+    return run();
+  } catch (e) {
+    if (!(e instanceof UnsafeEditError)) throw e;
+    return { path: wf.path, text: wf.text, edits: [], notes: ['could not edit it safely, so add the lines by hand'] };
+  }
+}
+
 type Node = { range?: [number, number, number] };
 export type MapPair = Pair & { key: Node };
 
@@ -83,13 +96,19 @@ export function applyEdits(wf: Workflow, edits: Edit[], undo: (id: string, job: 
     out.splice(e.line - 1, 0, ...e.added.map((l) => (crlf ? `${l}\r` : l)));
   }
   const text = out.join('\n');
-  const after = parseWorkflow(wf.path, text);
+  const unsafe = () => new UnsafeEditError(`could not edit ${wf.path} safely, so it was left alone`);
+  let after: Workflow;
+  try {
+    after = parseWorkflow(wf.path, text);
+  } catch {
+    throw unsafe();
+  }
   const undone = Object.entries(after.jobs).flatMap(([id, job]) => {
     const old = undo(id, job);
     return old ? [[id, old]] : [];
   });
   if (JSON.stringify([wf.name, wf.on, Object.entries(wf.jobs)]) !== JSON.stringify([after.name, after.on, undone])) {
-    throw new Error(`could not edit ${wf.path} safely, so it was left alone`);
+    throw unsafe();
   }
   return text;
 }

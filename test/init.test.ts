@@ -45,3 +45,31 @@ test('init --yes fixes and guards the workflow in one write, and arms the hook',
   assert.match(again.out, /Nothing to add\.[\s\S]*Nothing to add\./);
   assert.doesNotMatch(again.out, /Changed/);
 });
+
+test('init still installs the hook if a workflow cannot be guarded safely', async (t) => {
+  const unsafe = `on: pull_request
+concurrency:
+  group: ci
+  cancel-in-progress: true
+jobs:
+  a: &base
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: [{ run: echo }]
+  b: *base
+`;
+  const { work } = gitRepo(t, {
+    '.github/workflows/a.yml': unsafe,
+    '.github/workflows/b.yml': CI,
+  });
+  const r = await cli(['init', '--yes'], work);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /a\.yml[\s\S]*not changed: .*safely/);
+  assert.match(r.out, /Changed 1 file\./);
+  assert.match(r.out, /Armed\./);
+  assert.equal(readFileSync(join(work, '.github/workflows/a.yml'), 'utf8'), unsafe);
+  const fixed = readFileSync(join(work, '.github/workflows/b.yml'), 'utf8');
+  assert.match(fixed, /timeout-minutes: 30/);
+  assert.match(fixed, /needs: fuse/);
+  assert.match(readFileSync(join(work, '.git/hooks/pre-push'), 'utf8'), /installed by pushfuse/);
+});

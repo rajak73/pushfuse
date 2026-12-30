@@ -43,11 +43,11 @@ npx github:rajak73/pushfuse guard   # show how to stop them on GitHub too
 | `status` | What this clone has pushed in the last 24 hours |
 | `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
 | `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing |
-| `stop` | Cancels everything that is queued or running, for when it is already going wrong |
+| `stop` | Lists everything that is queued or running, and cancels it with `--yes`, for when it is already going wrong |
 
 `report` and `stop` need a token. They use `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login.
 
-Every command exits with 0 when it is done, 1 when something is over a limit or left for you to do (the message says what), and 2 when it could not run. So `pushfuse scan --max-usd 5` can fail a CI job.
+Every command exits with 0 when it is done, 1 when something is over a limit or left for you to do (the message says what), and 2 when it could not run. `fix` and `guard` without `--write` exit with 1 while they still have changes to make. So `pushfuse scan --max-usd 5` or `pushfuse guard` can fail a CI job.
 
 ### The hook stops the push, not the build
 

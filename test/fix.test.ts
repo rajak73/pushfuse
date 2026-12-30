@@ -116,3 +116,14 @@ jobs:
   assert.equal(readFileSync(join(work, '.github/workflows/a.yml'), 'utf8'), unsafe);
   assert.match(readFileSync(join(work, '.github/workflows/b.yml'), 'utf8'), /timeout-minutes: 30/);
 });
+
+test('fix without --write exits with 1 while it has changes to make, and 0 once they are made', async (t) => {
+  const { work } = gitRepo(t, { '.github/workflows/ci.yml': CI });
+  const pending = await cli(['fix'], work);
+  assert.equal(pending.code, 1, pending.err);
+  assert.match(pending.out, /Run pushfuse fix --write to change 1 file\./);
+  assert.equal((await cli(['fix', '--write'], work)).code, 0);
+  const done = await cli(['fix'], work);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /Nothing to fix\./);
+});

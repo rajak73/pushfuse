@@ -42,13 +42,14 @@ Options
   --write             fix, guard: change the files. init: do it without asking
   --repo <owner/name> report, stop: another repository (default: origin)
   --days <n>          report: how far back to look (default 7)
-  --public            Price standard runners at $0, as GitHub does for public repositories
+  --public            scan: price standard runners at $0, as GitHub does for public repositories
   --yes               stop: really cancel. init: do it without asking
   --json              scan, report: print JSON
 
 Exit codes
   0  done
-  1  over a limit (a stopped push, or scan --max-usd), or something is left for you to do
+  1  over a limit (a stopped push, or scan --max-usd), fix or guard found changes to make,
+     or something is left for you to do (the message says what)
   2  the command could not run, for example outside a git repository
 `;
 
@@ -208,7 +209,11 @@ function showEdits(fixes: FileFix[], command: string, nothing: string, next: str
   if (opt.write) {
     save(changed);
     print(green(`Changed ${files}.`) + ` ${next}`);
-  } else print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
+    return;
+  }
+  print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
+  // Changes are still to be made, so a CI step running `pushfuse guard` fails until they are.
+  process.exitCode = 1;
 }
 
 async function agree(question: string): Promise<boolean> {

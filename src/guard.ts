@@ -1,4 +1,4 @@
-import { type Edit, type FileFix, Layout, applyEdits, without } from './edit.ts';
+import { type Edit, type FileFix, Layout, applyEdits, editSafely, without } from './edit.ts';
 import { normaliseOn, startsOnBranches } from './triggers.ts';
 import type { Repo, Workflow } from './workflow.ts';
 
@@ -66,4 +66,4 @@ export function guardWorkflow(wf: Workflow): FileFix {
   return { path, text: guarded, edits, notes };
 }
 
-export const guardRepo = (repo: Repo): FileFix[] => repo.workflows.map(guardWorkflow);
+export const guardRepo = (repo: Repo): FileFix[] => repo.workflows.map((wf) => editSafely(wf, () => guardWorkflow(wf)));

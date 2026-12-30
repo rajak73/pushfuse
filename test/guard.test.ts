@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { guardWorkflow } from '../src/guard.ts';
 import { cli, gitRepo, wf } from './helpers.ts';
@@ -70,4 +72,25 @@ test('changes files only with --write', async (t) => {
   assert.match((await cli(['guard', '--write'], work)).out, /Changed 1 file\. Commit it/);
   assert.equal(git('diff', '--numstat').split('\t')[1], '0');
   assert.match((await cli(['guard'], work)).out, /Nothing to guard/);
+});
+
+test('guard leaves an unsafe workflow alone and changes the other files', async (t) => {
+  const unsafe = `on: pull_request
+jobs:
+  a: &base
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: [{ run: echo }]
+  b: *base
+`;
+  const { work } = gitRepo(t, {
+    '.github/workflows/a.yml': unsafe,
+    '.github/workflows/b.yml': CI,
+  });
+  const r = await cli(['guard', '--write'], work);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /a\.yml[\s\S]*not changed: .*safely/);
+  assert.match(r.out, /Changed 1 file\./);
+  assert.equal(readFileSync(join(work, '.github/workflows/a.yml'), 'utf8'), unsafe);
+  assert.match(readFileSync(join(work, '.github/workflows/b.yml'), 'utf8'), /needs: fuse/);
 });

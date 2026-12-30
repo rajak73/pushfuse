@@ -1,4 +1,4 @@
-import { type Edit, type FileFix, Layout, applyEdits, without } from './edit.ts';
+import { type Edit, type FileFix, Layout, applyEdits, editSafely, without } from './edit.ts';
 import { type Durations, history } from './estimate.ts';
 import { normaliseOn, startsOnBranches } from './triggers.ts';
 import type { Repo, Workflow } from './workflow.ts';
@@ -78,4 +78,4 @@ export function fixWorkflow(wf: Workflow, durations: Durations = {}, fallbackTim
 }
 
 export const fixRepo = (repo: Repo, durations: Durations, timeout: number): FileFix[] =>
-  repo.workflows.map((wf) => fixWorkflow(wf, durations, timeout));
+  repo.workflows.map((wf) => editSafely(wf, () => fixWorkflow(wf, durations, timeout)));

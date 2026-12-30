@@ -7981,6 +7981,16 @@ function jobsForPush(repo, scenario, options = {}) {
 }
 
 // src/edit.ts
+var UnsafeEditError = class extends Error {
+};
+function editSafely(wf, run) {
+  try {
+    return run();
+  } catch (e) {
+    if (!(e instanceof UnsafeEditError)) throw e;
+    return { path: wf.path, text: wf.text, edits: [], notes: ["could not edit it safely, so add the lines by hand"] };
+  }
+}
 var keyOf = (p) => (0, import_yaml3.isScalar)(p.key) ? String(p.key.value) : "";
 var find = (map, key) => map.items.find((p) => keyOf(p) === key);
 var Layout = class {
@@ -8027,13 +8037,19 @@ function applyEdits(wf, edits, undo) {
     out.splice(e.line - 1, 0, ...e.added.map((l) => crlf ? `${l}\r` : l));
   }
   const text = out.join("\n");
-  const after = parseWorkflow(wf.path, text);
+  const unsafe = () => new UnsafeEditError(`could not edit ${wf.path} safely, so it was left alone`);
+  let after;
+  try {
+    after = parseWorkflow(wf.path, text);
+  } catch {
+    throw unsafe();
+  }
   const undone = Object.entries(after.jobs).flatMap(([id, job]) => {
     const old = undo(id, job);
     return old ? [[id, old]] : [];
   });
   if (JSON.stringify([wf.name, wf.on, Object.entries(wf.jobs)]) !== JSON.stringify([after.name, after.on, undone])) {
-    throw new Error(`could not edit ${wf.path} safely, so it was left alone`);
+    throw unsafe();
   }
   return text;
 }
@@ -8099,7 +8115,7 @@ function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
   );
   return { path, text: fixed, edits, notes };
 }
-var fixRepo = (repo, durations, timeout) => repo.workflows.map((wf) => fixWorkflow(wf, durations, timeout));
+var fixRepo = (repo, durations, timeout) => repo.workflows.map((wf) => editSafely(wf, () => fixWorkflow(wf, durations, timeout)));
 
 // src/git.ts
 import { execFileSync } from "node:child_process";
@@ -8326,7 +8342,7 @@ function guardWorkflow(wf) {
   const guarded = applyEdits(wf, edits, (id, job) => id === JOB ? void 0 : waiting.has(id) ? without(job, "needs") : job);
   return { path, text: guarded, edits, notes };
 }
-var guardRepo = (repo) => repo.workflows.map(guardWorkflow);
+var guardRepo = (repo) => repo.workflows.map((wf) => editSafely(wf, () => guardWorkflow(wf)));
 
 // src/hook.ts
 import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync4, realpathSync, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "node:fs";

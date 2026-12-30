@@ -25,6 +25,30 @@ test('prices runners from their labels', () => {
   assert.ok(priceRunner(['our-big-box']).guessed);
 });
 
+test('prices GPU labels as billable larger runners', () => {
+  const linux = priceRunner(['linux-gpu-4-core']);
+  assert.equal(linux.usdPerMinute, 0.052);
+  assert.equal(linux.standard, false);
+  assert.equal(priceRunner(['windows-gpu-4-cores']).usdPerMinute, 0.102);
+
+  const inferred = priceRunner(['gpu-t4']);
+  assert.equal(inferred.usdPerMinute, 0.052);
+  assert.equal(inferred.guessed, true);
+  assert.equal(inferred.standard, false);
+  assert.equal(priceRunner(['windows', 'gpu-t4']).usdPerMinute, 0.102);
+  assert.equal(priceRunner(['linux-gpu-8-core']).usdPerMinute, inferred.usdPerMinute);
+  assert.equal(priceRunner(['self-hosted', 'linux-gpu-4-core']).usdPerMinute, 0);
+});
+
+test('distinguishes the standard Windows ARM runner from the 2-core larger runner', () => {
+  const larger = priceRunner(['windows-arm-2-core']);
+  const standard = priceRunner(['windows-11-arm']);
+  assert.equal(larger.usdPerMinute, 0.008);
+  assert.equal(larger.standard, false);
+  assert.equal(standard.usdPerMinute, 0.01);
+  assert.equal(standard.standard, true);
+});
+
 test('expands a matrix with include and exclude like the example in the GitHub docs', () => {
   const combos = expandMatrix(
     {

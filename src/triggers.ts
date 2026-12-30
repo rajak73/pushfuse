@@ -73,7 +73,7 @@ function pathsAllow(filter: Record<string, unknown>, files: string[] | undefined
   return true;
 }
 
-function branchAllows(filter: Record<string, unknown>, branch: string): boolean {
+export function branchAllows(filter: Record<string, unknown>, branch: string): boolean {
   if (filter.branches !== undefined) return matchesFilter(list(filter.branches), branch);
   if (filter['branches-ignore'] !== undefined) return !matchesFilter(list(filter['branches-ignore']), branch);
   return true;

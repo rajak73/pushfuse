@@ -174,6 +174,31 @@ jobs: { after: { runs-on: ubuntu-slim, steps: [] } }
   assert.equal(list[3]!.timeout, 15);
 });
 
+test('workflow_run filters on the branch of the triggering run', () => {
+  const ci = wf(`
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+jobs: { test: { runs-on: ubuntu-latest, steps: [] } }
+`);
+  const run = (filter: string, branch: string) => {
+    const deploy = wf(`
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    ${filter}
+jobs: { deploy: { runs-on: macos-latest, steps: [] } }
+`, 'deploy.yml');
+    return jobsForPush({ workflows: [ci, deploy], errors: [] }, { ...pr, branch }).map((j) => j.jobId);
+  };
+  assert.deepEqual(run("branches-ignore: ['feature/**']", 'feature/x'), ['test']);
+  assert.deepEqual(run("branches-ignore: ['feature/**']", 'fix/y'), ['test', 'deploy']);
+  assert.deepEqual(run('branches: [main]', 'feature/x'), ['test']);
+  assert.deepEqual(run('branches: [main]', 'main'), ['test', 'deploy']);
+});
+
 test('two workflows that start each other do not loop forever', () => {
   const loop = (name: string, other: string) =>
     `{ name: ${name}, on: { push: {}, workflow_run: { workflows: [${other}] } }, jobs: { j: { runs-on: ubuntu-latest, steps: [] } } }`;

@@ -94,3 +94,14 @@ jobs:
   assert.equal(readFileSync(join(work, '.github/workflows/a.yml'), 'utf8'), unsafe);
   assert.match(readFileSync(join(work, '.github/workflows/b.yml'), 'utf8'), /needs: fuse/);
 });
+
+test('guard without --write exits with 1 while a job has no fuse, so CI can check for it', async (t) => {
+  const { work } = gitRepo(t, { '.github/workflows/ci.yml': CI });
+  const pending = await cli(['guard'], work);
+  assert.equal(pending.code, 1, pending.err);
+  assert.match(pending.out, /Run pushfuse guard --write to change 1 file\./);
+  assert.equal((await cli(['guard', '--write'], work)).code, 0);
+  const done = await cli(['guard'], work);
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /Nothing to guard\./);
+});

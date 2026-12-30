@@ -7973,7 +7973,7 @@ function jobsForPush(repo, scenario, options = {}) {
     for (const follower of repo.workflows) {
       const on = normaliseOn(follower.on).workflow_run;
       if (!on || !Array.isArray(on.workflows) || !on.workflows.includes(wf.name)) continue;
-      if (Array.isArray(on.branches) && !matchesFilter(on.branches.map(String), scenario.branch)) continue;
+      if (!branchAllows(on, scenario.branch)) continue;
       queue.push({ wf: follower, event: "workflow_run" });
     }
   }

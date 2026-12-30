@@ -30,7 +30,8 @@ export function scan(repo: Repo, o: ScanOptions): ScanResult {
   const findings: Finding[] = [];
   const file = (path: string): string => path.replace('.github/workflows/', '');
 
-  const byJob = Map.groupBy(jobs, (j) => `${j.workflow}::${j.jobId}`);
+  const hosted = jobs.filter((j) => !j.runner.selfHosted);
+  const byJob = Map.groupBy(hosted, (j) => `${j.workflow}::${j.jobId}`);
   for (const group of byJob.values()) {
     const j = group[0]!;
     const where = `${file(j.workflow)} › ${j.jobId}`;
@@ -38,7 +39,6 @@ export function scan(repo: Repo, o: ScanOptions): ScanResult {
       findings.push({ level: 'info', where, problem: `runs a workflow from another repository (${j.runner.label}), so its cost is a guess`, fixable: false });
       continue;
     }
-    if (j.runner.selfHosted) continue;
     if (!j.timeoutSet) {
       const machines = group.length === 1 ? '' : ` on each of ${group.length} machines`;
       findings.push({

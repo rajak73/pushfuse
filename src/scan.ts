@@ -49,7 +49,7 @@ export function scan(repo: Repo, o: ScanOptions): ScanResult {
         fixable: true,
       });
     }
-    const macs = group.filter((g) => g.runner.usdPerMinute >= 0.062);
+    const macs = group.filter((g) => g.runner.macos);
     if (macs.length) {
       findings.push({ level: 'medium', where, problem: `uses macOS on every push, which costs 10 times as much as Linux`, usd: worstCost(macs, o), fixable: false });
     }

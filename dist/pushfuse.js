@@ -7443,15 +7443,15 @@ var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
   const label = labels.join(", ") || "unknown";
   const all = labels.map((l2) => l2.toLowerCase());
-  const base = { label, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
+  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
   const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? "";
   if (l === "ubuntu-slim") return { ...base, usdPerMinute: 2e-3, defaultTimeout: SLIM_TIMEOUT };
   if (/^macos-/.test(l)) {
-    if (/xlarge$/.test(l)) return { ...base, usdPerMinute: 0.102, standard: false };
-    if (/large$/.test(l)) return { ...base, usdPerMinute: 0.077, standard: false };
-    return { ...base, usdPerMinute: 0.062 };
+    if (/xlarge$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.102, standard: false };
+    if (/large$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.077, standard: false };
+    return { ...base, macos: true, usdPerMinute: 0.062 };
   }
   if (/^ubuntu-(latest|\d\d\.\d\d)$/.test(l)) return { ...base, usdPerMinute: 6e-3 };
   if (/^ubuntu-\d\d\.\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 5e-3 };
@@ -8641,7 +8641,7 @@ function scan(repo, o) {
         fixable: true
       });
     }
-    const macs = group.filter((g) => g.runner.usdPerMinute >= 0.062);
+    const macs = group.filter((g) => g.runner.macos);
     if (macs.length) {
       findings.push({ level: "medium", where, problem: `uses macOS on every push, which costs 10 times as much as Linux`, usd: worstCost(macs, o), fixable: false });
     }

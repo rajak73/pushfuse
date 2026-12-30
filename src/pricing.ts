@@ -12,6 +12,8 @@ const WINDOWS_ARM: Record<number, number> = { 2: 0.01, 4: 0.014, 8: 0.026, 16: 0
 export interface Runner {
   /** Label as written in the workflow, for example "ubuntu-latest". */
   label: string;
+  /** True for GitHub-hosted macOS runners, regardless of size or price. */
+  macos: boolean;
   usdPerMinute: number;
   /** Longest a job may run on this runner when the workflow sets no limit. */
   defaultTimeout: number;
@@ -30,7 +32,7 @@ const SLIM_TIMEOUT = 15;
 export function priceRunner(labels: string[]): Runner {
   const label = labels.join(', ') || 'unknown';
   const all = labels.map((l) => l.toLowerCase());
-  const base = { label, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
+  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
 
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes('self-hosted') || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
@@ -39,9 +41,9 @@ export function priceRunner(labels: string[]): Runner {
   if (l === 'ubuntu-slim') return { ...base, usdPerMinute: 0.002, defaultTimeout: SLIM_TIMEOUT };
 
   if (/^macos-/.test(l)) {
-    if (/xlarge$/.test(l)) return { ...base, usdPerMinute: 0.102, standard: false };
-    if (/large$/.test(l)) return { ...base, usdPerMinute: 0.077, standard: false };
-    return { ...base, usdPerMinute: 0.062 };
+    if (/xlarge$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.102, standard: false };
+    if (/large$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.077, standard: false };
+    return { ...base, macos: true, usdPerMinute: 0.062 };
   }
 
   if (/^ubuntu-(latest|\d\d\.\d\d)$/.test(l)) return { ...base, usdPerMinute: 0.006 };

@@ -12,6 +12,7 @@ const ZERO = /^0+$/;
 const SKIP_CI = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:\s*true$/im;
 
 /** Environment variables that coding agents set in the shells they open. */
+// Keep in step with "How pushfuse tells an agent from a person" in README.md.
 const AGENTS: [variable: string, name: string][] = [
   ['CLAUDECODE', 'claude-code'],
   ['CURSOR_AGENT', 'cursor'],

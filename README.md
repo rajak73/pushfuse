@@ -65,6 +65,37 @@ What to do instead:
 
 Agents that work side by side in git worktrees share one budget.
 
+### How pushfuse tells an agent from a person
+
+The hook checks the shell's environment for these variables (the first one set wins):
+
+| Environment variable | Name |
+|---|---|
+| `CLAUDECODE` | `claude-code` |
+| `CURSOR_AGENT` | `cursor` |
+| `CODEX_THREAD_ID` | `codex` |
+| `CODEX_SANDBOX` | `codex` |
+| `CODEX_CI` | `codex` |
+| `GEMINI_CLI` | `gemini-cli` |
+| `OPENCODE` | `opencode` |
+| `PUSHFUSE_AGENT` | `agent` |
+
+To mark any other coding tool as an agent, set `PUSHFUSE_AGENT=1` in the environment it runs commands in, for example:
+
+```sh
+PUSHFUSE_AGENT=1 my-agent
+```
+
+When an agent is detected, three things change:
+
+- `only-agents: true` applies — pushes from a shell without any of these variables skip the hook check.
+- `pushfuse reset` refuses to run (exit 2) and tells the agent to ask the person in charge.
+- The blown-fuse message tells the agent to stop and ask the person it works for, instead of telling the user to run `pushfuse reset`.
+
+Each counted push also records who made it, the agent's name or `person`, and `pushfuse status` lists them for each branch over the last 24 hours.
+
+This is only a hint read from the environment, not a security check. The GitHub Action does not use it — it counts every workflow run.
+
 ### The action catches what the hook can't
 
 A hook lives on one machine, and `git push --no-verify` skips it. The action checks the same limits on GitHub, from the real run history, before your expensive jobs start. `pushfuse guard --write` adds it to your workflows:

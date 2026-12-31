@@ -14,12 +14,17 @@ inputs:
     description: Dollars one branch may use in 24 hours. Overrides .pushfuse.yml.
   usd-per-day:
     description: Dollars the repository may use in 24 hours. Overrides .pushfuse.yml.
+  max-job-requests:
+    description: Maximum job list requests per check, counting each page. Set to 0 to check only pushes.
+    default: '100'
   override-label:
     description: A pull request with this label is let through. Leave empty to turn this off.
     default: pushfuse-override
 outputs:
   blown:
     description: '"true" when a limit was reached.'
+  partial:
+    description: '"true" when job history is incomplete or GitHub could not be checked.'
 runs:
   using: node24
   main: dist/action.js

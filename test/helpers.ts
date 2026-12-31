@@ -68,7 +68,7 @@ export function gitRepo(t: TestContext, files: Record<string, string>): { work: 
   return { work, git };
 }
 
-export type Route = (url: URL, method: string) => { status?: number; body: unknown } | undefined;
+export type Route = (url: URL, method: string) => { status?: number; headers?: Record<string, string>; body: unknown } | undefined;
 
 /** A stand-in for api.github.com. */
 export async function fakeGitHub(t: TestContext, route: Route): Promise<{ url: string; calls: string[] }> {
@@ -77,7 +77,7 @@ export async function fakeGitHub(t: TestContext, route: Route): Promise<{ url: s
     const url = new URL(req.url!, 'http://x');
     calls.push(`${req.method} ${url.pathname}`);
     const hit = route(url, req.method!) ?? { status: 404, body: { message: 'Not Found' } };
-    res.writeHead(hit.status ?? 200, { 'content-type': 'application/json' });
+    res.writeHead(hit.status ?? 200, { 'content-type': 'application/json', ...hit.headers });
     res.end(typeof hit.body === 'string' ? hit.body : JSON.stringify(hit.body));
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));

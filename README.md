@@ -11,6 +11,8 @@
 
 In December 2026 a developer [reported a GitHub bill of about $35,000](https://news.sulat.com/2026/12/19/github-actions-agent-bill/) after coding agents triggered builds on personal projects. GitHub's budgets can stop spending for an account or a repository, which also stops everyone else's work. They can't stop one runaway branch. pushfuse can.
 
+**[Check any public repository in your browser](https://rajak73.github.io/pushfuse/check/)**, with nothing to install.
+
 ## Quick start
 
 You need Node 22 or newer. Run this inside any repository that uses GitHub Actions:
@@ -32,12 +34,14 @@ npx github:rajak73/pushfuse arm     # stop runaway pushes from this clone
 npx github:rajak73/pushfuse guard   # show how to stop them on GitHub too
 ```
 
+To look at a repository without cloning it, name it: `npx github:rajak73/pushfuse scan vuejs/core`. This reads the files from GitHub. A public repository needs no token. A private one uses `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login.
+
 ## What it does
 
 | Command | What you get |
 |---|---|
 | `init` | `scan`, `fix`, `guard` and `arm` in one go. It asks before it changes anything |
-| `scan` | How many jobs one push starts, what they cost, and what makes them expensive |
+| `scan` | How many jobs one push starts, what they cost, and what makes them expensive. `scan owner/name` does the same for a repository on GitHub |
 | `fix` | Adds `timeout-minutes` and `concurrency` where they are missing. It only inserts lines, and only with `--write` |
 | `guard` | Puts the same limit in front of your jobs on GitHub. It only inserts lines, and only with `--write` |
 | `arm` | A `pre-push` hook that stops a push once the branch or repository is over its limit |
@@ -152,10 +156,14 @@ Run `pushfuse report` once, and the hook uses your real run times in place of th
 
 - **The dollars are estimates.** They come from [GitHub's price list](https://docs.github.com/en/billing/reference/actions-runner-pricing) and leave out your plan's included usage, storage and Copilot. Your invoice has the final word.
 - **The hook is a guard rail and not a lock.** An agent that wants to get past it can. Use the action too, and set a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) with "Stop usage" on as the last line.
-- **Some things are only known at run time,** such as step outputs and matrices built by a script. pushfuse counts those jobs and says how many there are.
+- **Some things are only known at run time,** such as step outputs and matrices built by a script. Then pushfuse says "up to" or "at least", and why.
 - **Pushes to your default branch** only count towards the limit for the whole repository when the action checks them, so a busy team can merge all day. The hook counts them like any other branch.
 - **Scheduled and manual runs** are not counted by the hook. The action counts their cost.
 - **When pushfuse can't decide, it lets the push through** and says why. A bug here should never keep you from your work.
+
+## Can you trust the job count?
+
+We compared pushfuse with the jobs GitHub really ran on 115 recent pull requests from 60 public projects. For 72 of them pushfuse gave one number, and 70 were right. For the other 43 it gave a range or a minimum, because something is only known at run time, and the real number always fitted. [What we compared, and where it was wrong](docs/accuracy.md)
 
 ## How common is this?
 

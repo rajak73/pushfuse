@@ -1,6 +1,6 @@
 # Third-party software
 
-The files in `dist` include [yaml](https://github.com/eemeli/yaml), under this licence:
+The files in `dist`, and `docs/check/app.js`, include [yaml](https://github.com/eemeli/yaml), under this licence:
 
 ```
 Copyright Eemeli Aro <eemeli@gmail.com>

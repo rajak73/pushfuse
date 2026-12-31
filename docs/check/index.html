@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src https://api.github.com https://raw.githubusercontent.com; base-uri 'none'; form-action 'self'">
+<title>What can one push cost on GitHub Actions? Check any repository</title>
+<meta name="description" content="Type a public GitHub repository and see how many CI jobs one push starts, which of them have no time limit, and what they could cost. No account, nothing to install.">
+<link rel="canonical" href="https://rajak73.github.io/pushfuse/check/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://rajak73.github.io/pushfuse/check/">
+<meta property="og:title" content="What can one push cost on GitHub Actions? Check any repository">
+<meta property="og:description" content="Type a public repository and see how many CI jobs one push starts, and what they could cost.">
+<meta property="og:image" content="https://rajak73.github.io/pushfuse/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23c4470f'/%3E%3Cpath d='M4 16h6m12 0h6' stroke='%23fff' stroke-width='3'/%3E%3Crect x='10' y='10' width='12' height='12' rx='3' fill='none' stroke='%23fff' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../style.css">
+<style>
+#status { min-height: 1.6em; margin: 14px 0 0; }
+#status.bad { color: var(--link); }
+#result { margin-top: 26px; padding-top: 30px; border-top: 1px solid var(--line); }
+#name { font: 600 15px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--soft); margin: 0 0 6px; overflow-wrap: anywhere; }
+#jobs { font-size: clamp(24px, 4.4vw, 32px); font-weight: 600; line-height: 1.2; letter-spacing: -.015em; margin: 0 0 12px; text-wrap: balance; }
+#notes p { margin: 0 0 4px; }
+#costs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 28px; margin: 26px 0 18px; }
+#costs div { border-top: 2px solid var(--ink); padding-top: 12px; }
+#costs dt { display: flex; align-items: center; min-height: 34px; font-size: 15px; }
+#costs dd { margin: 2px 0 0; line-height: 1.35; font-size: 30px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+#costs dd.soft { font-size: 15px; font-weight: 400; letter-spacing: 0; margin: 0; }
+#costs .hot { color: var(--none); }
+#costs input { width: 58px; padding: 2px 6px; text-align: right; }
+h3 { font-size: 18px; margin: 36px 0 8px; }
+.key { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; background: var(--none); }
+tbody th { overflow-wrap: anywhere; padding-right: 10px; }
+#advice { padding-left: 0; list-style: none; max-width: none; }
+#advice li { border-bottom: 1px solid var(--line); padding: 7px 0; margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+details { margin-top: 22px; }
+summary { cursor: pointer; color: var(--link); }
+textarea { display: block; width: 100%; height: 190px; margin: 0 0 12px; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--ink); background: var(--page); border: 1px solid var(--soft); border-radius: 6px; padding: 10px 12px; }
+details p { margin-top: 12px; }
+input[type=file] { width: auto; border: 0; padding: 0; font-size: 15px; }
+.row { display: flex; flex-wrap: wrap; gap: 12px 22px; align-items: center; }
+@media (max-width: 640px) {
+  #costs { grid-template-columns: 1fr; gap: 20px; }
+}
+</style>
+</head>
+<body>
+<main>
+<a class="brand" href="https://github.com/rajak73/pushfuse">pushfuse</a>
+<h1>What can one push cost in your repository?</h1>
+<p class="lede">Type a public GitHub repository. This page reads its workflow files, counts the CI jobs that one push starts, and shows what they could cost.</p>
+
+<form class="check" id="form">
+<label for="repo">Public repository</label>
+<input id="repo" name="repo" placeholder="owner/name" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+<button id="go">Check</button>
+</form>
+<p class="soft">Or try <a href="?repo=vuejs/core" data-try="vuejs/core">vuejs/core</a>, <a href="?repo=pydantic/pydantic" data-try="pydantic/pydantic">pydantic/pydantic</a> or <a href="?repo=tokio-rs/tokio" data-try="tokio-rs/tokio">tokio-rs/tokio</a>.</p>
+<p id="status" role="status"><noscript>This page needs JavaScript, because the check runs in your browser.</noscript></p>
+
+<section id="result" aria-labelledby="name" hidden>
+<h2 id="name"></h2>
+<p id="jobs"></p>
+<div id="notes"></div>
+<dl id="costs">
+<div>
+<dt><label>If every job takes <input id="minutes" type="number" min="1" max="360" value="5" inputmode="numeric"> min</label></dt>
+<dd id="usual"></dd>
+</div>
+<div>
+<dt>If every job hangs</dt>
+<dd id="worst" class="hot"></dd>
+<dd class="soft">until GitHub stops it</dd>
+</div>
+<div>
+<dt><label>For <input id="pushes" type="number" min="1" max="9999" value="50" inputmode="numeric"> pushes in a day</label></dt>
+<dd id="day"></dd>
+<dd id="day-worst" class="soft"></dd>
+</div>
+</dl>
+<p id="free" class="soft"></p>
+
+<div id="table">
+<h3>Where the jobs come from</h3>
+<table>
+<thead><tr>
+<th scope="col">Workflow</th>
+<th scope="col" class="bar" aria-hidden="true"></th>
+<th scope="col">Jobs per push</th>
+<th scope="col"><span class="key"></span>Without a time limit</th>
+<th scope="col">If every job hangs</th>
+</tr></thead>
+<tbody id="rows"></tbody>
+</table>
+</div>
+
+<div id="more">
+<h3>What else adds to the bill</h3>
+<ul id="advice"></ul>
+</div>
+
+<div id="fix">
+<h3>Fix it</h3>
+<p>Run this inside a clone. It adds the missing time limits, stops runs that a newer push has replaced, and stops a branch that goes over its budget. It shows every change first and asks before it makes any.</p>
+<pre><code>npx github:rajak73/pushfuse init</code></pre>
+</div>
+<p id="share"><button id="copy" type="button" class="quiet">Copy a link to this result</button></p>
+</section>
+
+<details>
+<summary>Check a private repository</summary>
+<p>Paste a workflow file, or pick all the files in <code>.github/workflows</code>. They stay in your browser.</p>
+<textarea id="paste" aria-label="Workflow file" placeholder="on: pull_request&#10;jobs:&#10;  test:&#10;    runs-on: ubuntu-latest" spellcheck="false"></textarea>
+<div class="row">
+<button id="paste-go" type="button">Check this text</button>
+<label>or <input id="files" type="file" accept=".yml,.yaml" multiple></label>
+</div>
+</details>
+
+<h2>How it works</h2>
+<ul>
+<li>Your browser asks GitHub for the files. We have no server, so nobody else sees what you check.</li>
+<li>It looks at one push to a branch with an open pull request, and assumes that every path filter matches. Many real pushes start fewer jobs.</li>
+<li>Some conditions and matrices are only known when the workflow runs. The result says so when a number depends on them.</li>
+<li>We compared our counts with the jobs that GitHub really ran on 115 pull requests. <a href="https://github.com/rajak73/pushfuse/blob/main/docs/accuracy.md">See how often they were right.</a></li>
+<li>“If every job hangs” means each job runs until GitHub stops it. It is a ceiling, not a forecast.</li>
+<li>Prices are GitHub’s own, checked on <span id="prices"></span>. Your invoice has the final word.</li>
+<li>GitHub allows 60 checks an hour from one place without a login.</li>
+</ul>
+<p>We ran the same check on 39 well-known projects. <a href="../">See how they compare.</a></p>
+</main>
+<footer>
+<a href="https://github.com/rajak73/pushfuse">Code</a>
+<a href="https://github.com/marketplace/actions/pushfuse">GitHub Marketplace</a>
+<a href="https://github.com/rajak73/pushfuse/issues">Issues</a>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

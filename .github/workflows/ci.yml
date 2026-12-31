@@ -46,7 +46,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - name: The committed build matches the source
-        run: git diff --exit-code dist
+        run: git diff --exit-code dist docs/check
 
   # Blow the fuse on purpose, on GitHub itself, and check that it really stops.
   # Only on pull requests, because pushes to the default branch have no hourly limit.

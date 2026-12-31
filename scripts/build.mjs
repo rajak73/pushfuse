@@ -15,3 +15,14 @@ await build({
   define: { __VERSION__: JSON.stringify(version) },
 });
 chmodSync('dist/pushfuse.js', 0o755);
+// The same code for docs/check, where people try it without installing anything.
+await build({
+  entryPoints: ['src/web.ts'],
+  outfile: 'docs/check/app.js',
+  bundle: true,
+  minify: true,
+  platform: 'browser',
+  target: 'es2023',
+  format: 'esm',
+  banner: { js: '// Built from src/web.ts. Includes yaml, see https://github.com/rajak73/pushfuse/blob/main/THIRD_PARTY.md' },
+});

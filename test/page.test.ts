@@ -6,6 +6,18 @@ import { renderPage } from '../scripts/page.mjs';
 
 const read = (name: string): string => readFileSync(new URL(`../docs/${name}`, import.meta.url), 'utf8');
 
+test('the README repeats the numbers in docs/accuracy.md', () => {
+  const rows = [...read('accuracy.md').matchAll(/^\| [^|]+ \| (\d+) \| (\d+) \| (\d+) \| (\d+) \| (\d+) \|$/gm)].map((m) => m.slice(1).map(Number));
+  assert.equal(rows.length, 2);
+  const [pulls, plain, right, ranges, inside] = [0, 1, 2, 3, 4].map((i) => rows[0]![i]! + rows[1]![i]!);
+  const readme = read('../README.md');
+  assert.equal(plain! + ranges!, pulls);
+  assert.equal(inside, ranges); // The README says "always fitted".
+  assert.ok(readme.includes(`on ${pulls} recent pull requests`));
+  assert.ok(readme.includes(`For ${plain} of them pushfuse gave one number, and ${right} were right. For the other ${ranges} `));
+  assert.ok(read('check/index.html').includes(`on ${pulls} pull requests`));
+});
+
 test('the survey page shows the numbers in docs/survey.md', () => {
   const page = read('index.html');
   const survey = read('survey.md');

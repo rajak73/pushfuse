@@ -7420,7 +7420,8 @@ function parseConfig(text) {
 var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
 var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
-var WINDOWS_ARM = { 2: 0.01, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var WINDOWS_ARM = { 2: 8e-3, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 var HOSTED_DEFAULT_TIMEOUT = 360;
 var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
@@ -7429,6 +7430,10 @@ function priceRunner(labels) {
   const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
+  if (all.some((x) => x.includes("gpu"))) {
+    const os = all.some((x) => x.includes("windows")) ? "windows" : "linux";
+    return { ...base, usdPerMinute: GPU_4_CORE[os], standard: false, guessed: true };
+  }
   const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? "";
   if (l === "ubuntu-slim") return { ...base, usdPerMinute: 2e-3, defaultTimeout: SLIM_TIMEOUT };
   if (/^macos-/.test(l)) {

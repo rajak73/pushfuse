@@ -6,7 +6,9 @@ import type { Job, Run } from '../src/github.ts';
 import { buildReport } from '../src/report.ts';
 import { ACTION, type Route, cli, fakeGitHub, gitRepo, run, tempDir, write } from './helpers.ts';
 
-const ago = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
+// One clock for the whole file. With two, a job of 10 minutes can last a millisecond longer, and is billed as 11.
+const NOW = Date.now();
+const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 
 const makeRun = (id: number, minutesAgo: number, extra: Partial<Run> = {}): Run => ({
   id,
@@ -264,16 +266,15 @@ test('a fork with the same branch name is counted apart', async (t) => {
 });
 
 test('the report adds up jobs and finds what ran for nothing', () => {
-  const now = Date.now();
   const history = [
-    // Replaced 4.5 minutes into its 20, billed as 5, so 15 were for nothing. Exactly 5 would round up to 6 whenever the clock ticks between two timestamps.
+    // Replaced 5 minutes into its 20, so 15 were for nothing.
     { run: makeRun(1, 60), jobs: [makeJob(60, 20), makeJob(60, 0, { conclusion: 'skipped' })] },
-    { run: makeRun(2, 55.5), jobs: [makeJob(55, 9.2, { labels: ['macos-latest'] })] },
+    { run: makeRun(2, 55), jobs: [makeJob(55, 9.2, { labels: ['macos-latest'] })] },
     // The same commit again is a re-run and not a newer push.
     { run: makeRun(3, 50, { head_sha: 'sha2' }), jobs: [makeJob(50, 3)] },
     { run: makeRun(4, 40, { head_branch: 'main', event: 'schedule', name: 'Nightly' }), jobs: [makeJob(40, 2, { labels: ['self-hosted'] })] },
   ];
-  const r = buildReport(history, false, now);
+  const r = buildReport(history, false, NOW);
   assert.equal(r.total.minutes, 20 + 10 + 3);
   assert.ok(Math.abs(r.total.usd - (23 * 0.006 + 10 * 0.062)) < 1e-9);
   assert.equal(r.outdated.minutes, 15);

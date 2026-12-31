@@ -9,7 +9,7 @@ export interface Usage {
   repoUsd: number;
 }
 
-export const usd = (n: number): string => (n > 0 && n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`);
+export const usd = (n: number): string => (n > 0 && n < 0.01 ? '<$0.01' : `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 
 /** Returns why the fuse blows, or nothing when every limit holds. */
 export function overLimit(u: Usage, limits: Config['limits']): string | undefined {

@@ -7575,7 +7575,7 @@ function billJob(job, publicRepo, now) {
 }
 
 // src/limits.ts
-var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toFixed(2)}`;
+var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 function overLimit(u, limits) {
   if (u.branchPushesLastHour > limits.pushesPerHour) {
     return `this would be push ${u.branchPushesLastHour} to the branch in an hour, and the limit is ${limits.pushesPerHour}`;

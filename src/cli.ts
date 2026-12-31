@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { CONFIG_FILE, loadConfig } from './config.ts';
+import { CONFIG_FILE, DEFAULTS, loadConfig } from './config.ts';
 import { isMeasured } from './estimate.ts';
 import type { FileFix } from './edit.ts';
 import { fixRepo } from './fix.ts';
@@ -15,15 +15,18 @@ import { arm, checkPush, detectAgent, disarm } from './hook.ts';
 import { Ledger, withinHour } from './ledger.ts';
 import { usd } from './limits.ts';
 import { PRICES_CHECKED_ON } from './pricing.ts';
+import { type RemoteRepo, fetchRepo, readSlug } from './remote.ts';
+import { loadRepo } from './repo.ts';
 import { type Line, buildReport, fetchHistory } from './report.ts';
-import { type Finding, scan } from './scan.ts';
-import { bold, clip, dim, green, red, table, yellow } from './ui.ts';
-import { type Repo, loadRepo, parseWorkflow } from './workflow.ts';
+import { type Finding, countJobs, scan } from './scan.ts';
+import { SELF, bold, clip, dim, green, red, table, yellow } from './ui.ts';
+import { type Repo, parseWorkflow } from './workflow.ts';
 
 const HELP = `${bold('pushfuse')}: a fuse for your CI bill
 
   ${bold('init')}     Scan, then fix, guard and arm in one go. Asks before it changes anything.
   ${bold('scan')}     What one push can cost, and what makes it expensive. Works offline.
+           Add owner/name to look at a repository on GitHub instead of this one.
   ${bold('fix')}      Add missing time limits and stop outdated runs. Shows the change first.
   ${bold('arm')}      Install a git hook that stops pushes once a limit is reached.
   ${bold('guard')}    Put the same limit in front of your jobs on GitHub. Shows the change first.
@@ -99,43 +102,54 @@ const ledger = (): Ledger => new Ledger(stateDir(cwd));
 const count = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
 const print = (s = ''): void => console.log(s);
 
-function runScan(next = true): void {
+/** Look at this clone, or at a repository on GitHub when one is named. */
+async function runScan(name?: string, next = true): Promise<void> {
+  let remote: RemoteRepo | undefined;
+  if (name !== undefined) {
+    const slug = readSlug(name);
+    if (!slug) throw new UserError(`"${name}" is not a repository. Write it as owner/name`);
+    remote = await fetchRepo(slug, { token: findToken(process.env), api: process.env.GITHUB_API_URL });
+  }
   const root = repoRoot(cwd);
-  const repo = loadRepo(root);
+  const repo = remote?.repo ?? loadRepo(root);
   if (repo.workflows.length === 0 && repo.errors.length === 0) {
-    print('No workflows found in .github/workflows, so pushes here cost nothing.');
+    print(`No workflows ${remote ? `run in ${remote.slug}` : 'found in .github/workflows'}, so pushes ${remote ? 'there' : 'here'} cost nothing.`);
     return;
   }
-  const config = loadConfig(root);
-  const publicRepo = opt.public ?? config.publicRepo;
-  const base = defaultBranch(cwd);
+  const config = remote ? DEFAULTS : loadConfig(root);
+  const publicRepo = opt.public ?? remote?.publicRepo ?? config.publicRepo;
+  // Public repositories are not billed, so show what the same jobs would cost in a private one.
+  const asPrivate = remote?.publicRepo && !opt.public;
+  const base = remote?.defaultBranch ?? defaultBranch(cwd);
   const branch = opt.branch ?? 'feature/example';
-  const durations = inGit() ? ledger().durations() : {};
+  const durations = !remote && inGit() ? ledger().durations() : {};
   const result = scan(repo, {
     scenario: { branch, defaultBranch: base, pullRequest: branch !== base },
     pushes: number('pushes', 50),
     gap: number('gap', 5),
     publicRepo,
+    asPrivate,
     assumeMinutes: config.assumeMinutes,
     durations,
-    repository: originSlug(cwd),
+    repository: remote?.slug ?? originSlug(cwd),
   });
   const max = opt['max-usd'] === undefined ? Infinity : number('max-usd', 0);
   if (result.perPush.worst > max) process.exitCode = 1;
 
   if (opt.json) {
-    print(JSON.stringify({ ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
+    print(JSON.stringify({ ...(remote && { repository: remote.slug, disabled: remote.disabled }), ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
     return;
   }
 
   const { jobs, perPush, agentDay } = result;
   const target = branch === base ? `to ${base}` : 'to a branch with an open pull request';
+  const { text, notes } = countJobs(jobs);
   print();
-  const maybe = jobs.filter((j) => j.maybe).length;
-  print(bold(`One push ${target} starts ${maybe ? 'up to ' : ''}${count(jobs.length, 'job')}.`));
-  if (maybe) print(dim(`${maybe} of them may be skipped, depending on conditions that are only known at run time.`));
+  print(bold(`${remote ? `${remote.slug}: one` : 'One'} push ${target} starts ${text}.`));
+  if (remote?.disabled.length) notes.push(`${count(remote.disabled.length, 'workflow')} switched off on GitHub, so not counted.`);
+  for (const note of notes) print(dim(note));
   print();
-  if (publicRepo && perPush.worst === 0) {
+  if (publicRepo && !asPrivate && perPush.worst === 0) {
     print('They cost nothing, because standard runners are free in public repositories.');
     return;
   }
@@ -155,9 +169,12 @@ function runScan(next = true): void {
   for (const e of repo.errors) print(`  ${yellow('SKIP')}  ${e.path}: ${e.message}`);
 
   print();
-  if (next && result.findings.some((f) => f.fixable)) print(`Next: ${bold('pushfuse fix')} shows a repair, and ${bold('pushfuse arm')} stops runaway pushes.`);
-  else if (next) print(`Next: ${bold('pushfuse arm')} stops runaway pushes.`);
-  if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "pushfuse report" once to use your real run times.`));
+  const where = remote ? 'in a clone, ' : '';
+  if (next && result.findings.some((f) => f.fixable)) print(`Next: ${where}${bold(`${SELF} fix`)} shows a repair, and ${bold(`${SELF} arm`)} stops runaway pushes.`);
+  else if (next) print(`Next: ${where}${bold(`${SELF} arm`)} stops runaway pushes.`);
+  if (asPrivate) print(dim(`This repository is public, so standard runners are free. The dollars show what a private one would pay (prices checked ${PRICES_CHECKED_ON}).`));
+  if (remote) return;
+  if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "${SELF} report" once to use your real run times.`));
   if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
 }
 
@@ -211,7 +228,7 @@ function showEdits(fixes: FileFix[], command: string, nothing: string, next: str
     print(green(`Changed ${files}.`) + ` ${next}`);
     return;
   }
-  print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
+  print(`Run ${bold(`${SELF} ${command} --write`)} to change ${files}.`);
   // Changes are still to be made, so a CI step running `pushfuse guard` fails until they are.
   process.exitCode = 1;
 }
@@ -233,7 +250,7 @@ async function agree(question: string): Promise<boolean> {
 /** Everything a new repository needs, shown first and written only after a yes. */
 async function runInit(): Promise<void> {
   needGit();
-  runScan(false);
+  await runScan(undefined, false);
   const repo = loadRepo(repoRoot(cwd));
   if (repo.workflows.length === 0) return;
   // Guard the fixed files rather than the originals, so one write carries both.
@@ -247,7 +264,7 @@ async function runInit(): Promise<void> {
   const changed = guarded.filter((f, i) => f.text !== repo.workflows[i]!.text);
   const files = count(changed.length, 'file');
   if (!(await agree(changed.length ? `Change ${files} and install the push hook?` : 'Install the push hook?'))) {
-    print(`Nothing was changed. Run ${bold('pushfuse init --yes')} to make these changes.`);
+    print(`Nothing was changed. Run ${bold(`${SELF} init --yes`)} to make these changes.`);
     return;
   }
   save(changed);
@@ -285,7 +302,7 @@ function runArm(): void {
     ['One branch in 24 hours', usd(limits.usdPerBranchPerDay)],
     ['The whole repository in 24 hours', usd(limits.usdPerDay)],
   ]));
-  print(dim(`Change the limits in ${CONFIG_FILE}. Run "pushfuse disarm" to remove the hook.`));
+  print(dim(`Change the limits in ${CONFIG_FILE}. Run "${SELF} disarm" to remove the hook.`));
 }
 
 async function runPrePush(): Promise<void> {
@@ -353,7 +370,7 @@ async function runReport(): Promise<void> {
   }
   print(`\n${bold(slug)}, last ${count(days, 'day')}: ${count(r.runs, 'run')}, ${count(r.total.minutes, 'minute')}, ${bold(usd(r.total.usd))}`);
   if (publicRepo) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
-  if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold('pushfuse fix')} stops that.`);
+  if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold(`${SELF} fix`)} stops that.`);
   const section = (title: string, lines: Line[]): void => {
     print(`\n${bold(title)}`);
     print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), count(l.runs, 'run'), `${l.minutes} min`, usd(l.usd)])));
@@ -374,7 +391,7 @@ async function runStop(): Promise<void> {
   }
   for (const r of runs) print(`  ${clip(r.name, 30)}  ${dim(clip(r.head_branch ?? '', 40))}  ${r.status}`);
   if (!opt.yes) {
-    print(`\nRun ${bold('pushfuse stop --yes')} to cancel ${runs.length === 1 ? 'this run' : `these ${runs.length} runs`}.`);
+    print(`\nRun ${bold(`${SELF} stop --yes`)} to cancel ${runs.length === 1 ? 'this run' : `these ${runs.length} runs`}.`);
     return;
   }
   const results = await Promise.allSettled(runs.map((r) => gh.cancel(r.id)));
@@ -388,7 +405,7 @@ async function runStop(): Promise<void> {
 
 const commands: Record<string, () => void | Promise<void>> = {
   init: runInit,
-  scan: runScan,
+  scan: () => runScan(positionals[1]),
   fix: runFix,
   arm: runArm,
   guard: runGuard,

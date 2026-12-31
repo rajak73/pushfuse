@@ -5,7 +5,8 @@ import { expectedCost } from './estimate.ts';
 import { defaultBranch, git, originSlug, repoRoot, stateDir, tryGit } from './git.ts';
 import { Ledger, type PushEntry, TAGS, withinHour } from './ledger.ts';
 import { overLimit, usd } from './limits.ts';
-import { jobsForPush, loadRepo } from './workflow.ts';
+import { loadRepo } from './repo.ts';
+import { jobsForPush } from './workflow.ts';
 
 const MARK = '# installed by pushfuse';
 const ZERO = /^0+$/;

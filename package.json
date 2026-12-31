@@ -1,6 +1,6 @@
 {
   "name": "pushfuse",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A fuse for your CI bill. Stops coding agents from burning through GitHub Actions minutes, before the push leaves your machine.",
   "homepage": "https://github.com/rajak73/pushfuse#readme",
   "bugs": "https://github.com/rajak73/pushfuse/issues",

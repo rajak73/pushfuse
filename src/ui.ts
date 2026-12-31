@@ -10,6 +10,9 @@ export const red = (s: string): string => paint(['bold', 'red'], s);
 export const yellow = (s: string): string => paint('yellow', s);
 export const green = (s: string): string => paint('green', s);
 
+/** What to type to run this again. npx runs a command without installing it, so the short name would not be found. */
+export const SELF = process.env.npm_command === 'exec' ? 'npx github:rajak73/pushfuse' : 'pushfuse';
+
 /** Left-align the first column and right-align the rest. */
 export function table(rows: string[][]): string {
   const widths = (rows[0] ?? []).map((_, c) => Math.max(...rows.map((r) => (r[c] ?? '').length)));

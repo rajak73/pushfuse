@@ -1,7 +1,5 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, posix } from 'node:path';
 import { parse } from 'yaml';
-import { type Context, UNKNOWN, type Value, condition, resolve } from './expr.ts';
+import { type Context, Json, UNKNOWN, type Value, YOU, condition, resolve } from './expr.ts';
 import { type Runner, priceRunner } from './pricing.ts';
 import { type EventName, type PushScenario, branchAllows, eventsFor, normaliseOn } from './triggers.ts';
 
@@ -32,14 +30,18 @@ export interface JobRun {
   timeoutSet: boolean;
   /** Set when a newer push stops this job. */
   cancelledByNewerPush: boolean;
-  /** Its `if:` depends on something only known at run time, such as a step output. */
+  /** It, or a job it needs, has an `if:` that depends on something only known at run time, such as a step output. */
   maybe: boolean;
+  /** Its matrix is built at run time, so there may be more jobs like this one. */
+  open: boolean;
   /** Set when the job lives in another repository, so we cannot see inside it. */
   external: boolean;
 }
 
 export interface Repo {
   workflows: Workflow[];
+  /** Workflows from other repositories that these ones call, with `path` as it is written in `uses:`. */
+  called?: Workflow[];
   errors: { path: string; message: string }[];
 }
 
@@ -60,19 +62,12 @@ export function parseWorkflow(path: string, text: string): Workflow {
   };
 }
 
-export function loadRepo(root: string): Repo {
-  const dir = join(root, '.github', 'workflows');
+/** Read workflow files. One that cannot be read is reported, and the others still count. */
+export function parseRepo(files: { path: string; text: string }[]): Repo {
   const repo: Repo = { workflows: [], errors: [] };
-  let names: string[];
-  try {
-    names = readdirSync(dir).filter((n) => /\.ya?ml$/.test(n)).sort();
-  } catch {
-    return repo;
-  }
-  for (const name of names) {
-    const path = `.github/workflows/${name}`;
+  for (const { path, text } of files) {
     try {
-      repo.workflows.push(parseWorkflow(path, readFileSync(join(dir, name), 'utf8')));
+      repo.workflows.push(parseWorkflow(path, text));
     } catch (e) {
       repo.errors.push({ path, message: (e as Error).message.split('\n')[0]! });
     }
@@ -80,41 +75,66 @@ export function loadRepo(root: string): Repo {
   return repo;
 }
 
+/** A list in the matrix may come from an expression. When it is only known at run time, we have to guess. */
+function matrixList(raw: unknown, ctx: Context): { list: unknown[] | undefined; known: boolean } {
+  if (raw === undefined || raw === null) return { list: undefined, known: true };
+  if (Array.isArray(raw)) return { list: raw, known: true };
+  const value = resolve(raw, ctx);
+  return {
+    list: value instanceof Json && Array.isArray(value.value) ? value.value : undefined,
+    known: resolve(raw, ctx, false) !== UNKNOWN,
+  };
+}
+
+/** GitHub does not care about upper and lower case in the names of matrix values. */
+const nameIn = (o: Dict, name: string): string | undefined =>
+  name in o ? name : Object.keys(o).find((k) => k.toLowerCase() === name.toLowerCase());
+
 /** Expand `strategy.matrix` the way GitHub does. Returns one entry of matrix values per job. */
 export function expandMatrix(raw: unknown, ctx: Context): Dict[] {
-  if (!isDict(raw)) return [{}];
-  const { include, exclude, ...axes } = raw;
+  return readMatrix(raw, ctx).combos;
+}
+
+function readMatrix(raw: unknown, ctx: Context): { combos: Dict[]; known: boolean } {
+  if (typeof raw === 'string') {
+    const value = resolve(raw, ctx);
+    const known = resolve(raw, ctx, false) !== UNKNOWN;
+    return value instanceof Json && isDict(value.value) ? { ...readMatrix(value.value, ctx), known } : { combos: [{}], known };
+  }
+  if (!isDict(raw)) return { combos: [{}], known: true };
+  const { include: rawInclude, exclude: rawExclude, ...axes } = raw;
+  const include = matrixList(rawInclude, ctx);
+  const exclude = matrixList(rawExclude, ctx);
+  let known = include.known && exclude.known;
   let combos: Dict[] = [{}];
   let hasAxis = false;
   for (const [key, values] of Object.entries(axes)) {
+    const axis = matrixList(values, ctx);
+    known &&= axis.known;
     // An axis built at run time has an unknown length, so count it once.
-    const options = Array.isArray(values) ? values : [resolve(values, ctx)];
+    const options = axis.list ?? [resolve(values, ctx)];
     if (options.length === 0) continue;
     hasAxis = true;
-    combos = combos.flatMap((c) => options.map((o) => ({ ...c, [key]: o as unknown })));
+    combos = combos.flatMap((c) => options.map((o) => ({ ...c, [key]: o })));
   }
   const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
-  if (Array.isArray(exclude)) {
-    combos = combos.filter(
-      (c) => !exclude.some((x) => isDict(x) && Object.entries(x).every(([k, v]) => same(c[k], v))),
-    );
+  const has = (c: Dict, k: string, v: unknown): boolean => same(c[nameIn(c, k) ?? k], v);
+  for (const x of (exclude.list ?? []).filter(isDict)) {
+    combos = combos.filter((c) => !Object.entries(x).every(([k, v]) => has(c, k, v)));
   }
-  if (Array.isArray(include)) {
-    const extra: Dict[] = [];
-    const original = hasAxis ? combos.map((c) => ({ ...c })) : [];
-    for (const inc of include.filter(isDict)) {
-      let merged = false;
-      original.forEach((o, i) => {
-        if (Object.entries(inc).every(([k, v]) => !(k in o) || same(o[k], v))) {
-          Object.assign(combos[i]!, inc);
-          merged = true;
-        }
-      });
-      if (!merged) extra.push({ ...inc });
-    }
-    combos = hasAxis ? [...combos, ...extra] : extra.length ? extra : [{}];
+  const extra: Dict[] = [];
+  const original = hasAxis ? combos.map((c) => ({ ...c })) : [];
+  for (const inc of (include.list ?? []).filter(isDict)) {
+    let merged = false;
+    original.forEach((o, i) => {
+      if (!Object.entries(inc).every(([k, v]) => nameIn(o, k) === undefined || has(o, k, v))) return;
+      for (const [k, v] of Object.entries(inc)) combos[i]![nameIn(combos[i]!, k) ?? k] = v;
+      merged = true;
+    });
+    if (!merged) extra.push({ ...inc });
   }
-  return combos.slice(0, 256);
+  combos = hasAxis ? [...combos, ...extra] : extra.length ? extra : [{}];
+  return { combos: combos.slice(0, 256), known };
 }
 
 function flatten(prefix: string, value: unknown, into: Context): void {
@@ -141,6 +161,8 @@ export function cancelsOldRuns(concurrency: unknown, ctx: Context): boolean {
 export interface ExpandOptions {
   repository?: string;
   publicRepo?: boolean;
+  /** The pull request comes from a fork, and not from a branch of the repository itself. */
+  fork?: boolean;
 }
 
 function contextFor(event: EventName, s: PushScenario, o: ExpandOptions): Context {
@@ -159,6 +181,10 @@ function contextFor(event: EventName, s: PushScenario, o: ExpandOptions): Contex
     'github.event.workflow_run.conclusion': 'success',
     'github.event.workflow_run.head_branch': s.branch,
     'github.event.deleted': false,
+    'github.actor': YOU,
+    'github.triggering_actor': YOU,
+    'github.event.sender.login': YOU,
+    'github.event.sender.type': 'User',
   };
   if (event === 'pull_request' || event === 'pull_request_target') {
     Object.assign(ctx, {
@@ -168,6 +194,11 @@ function contextFor(event: EventName, s: PushScenario, o: ExpandOptions): Contex
       'github.event.pull_request.number': 1,
       'github.event.number': 1,
       'github.event.pull_request.merged': false,
+      'github.event.pull_request.draft': false,
+      'github.event.pull_request.state': 'open',
+      'github.event.pull_request.user.login': YOU,
+      'github.event.pull_request.user.type': 'User',
+      'github.event.pull_request.head.repo.fork': Boolean(o.fork),
       'github.event.pull_request.labels.*.name': '',
       'github.event.pull_request.head.ref': s.branch,
       'github.event.pull_request.base.ref': s.defaultBranch,
@@ -176,6 +207,11 @@ function contextFor(event: EventName, s: PushScenario, o: ExpandOptions): Contex
   if (o.repository) {
     ctx['github.repository'] = o.repository;
     ctx['github.repository_owner'] = o.repository.split('/')[0]!;
+    ctx['github.event.repository.full_name'] = o.repository;
+    if (ctx['github.event.action'] === 'synchronize') {
+      ctx['github.event.pull_request.head.repo.full_name'] = o.fork ? `${YOU}/fork` : o.repository;
+      ctx['github.event.pull_request.base.repo.full_name'] = o.repository;
+    }
   }
   return ctx;
 }
@@ -206,45 +242,79 @@ function runnerLabels(raw: unknown, ctx: Context): string[] {
   });
 }
 
-function expandJobs(wf: Workflow, event: EventName, ctx: Context, repo: Repo, cancelled: boolean, maybeCaller: boolean, parents: { path: string; names: string[] }): JobRun[] {
-  const wfCancelled = cancelled || cancelsOldRuns(wf.concurrency, ctx);
-  const skipped = new Set<string>();
+/** Where `uses:` points: a path in this repository, or "owner/repo/.github/workflows/x.yml@ref" for another one. */
+export function calledPath(from: string, uses: string): string {
+  const local = /^[.$]\/(\.github\/workflows\/[^@]+)$/.exec(uses)?.[1];
+  if (!local) return uses;
+  // Inside a workflow from another repository, "./" means that repository, at the same commit.
+  const [, owner = '', ref = ''] = /^([^@]+?\/)\.github\/workflows\/[^@]+(@.+)$/.exec(from) ?? [];
+  return `${owner}${local}${ref}`;
+}
+
+type State = 'runs' | 'maybe' | 'skipped';
+
+/** Work out which jobs run. A job waits for the jobs it needs, and is skipped when they are, unless it says otherwise. */
+function jobStates(wf: Workflow, ctx: Context): Map<string, { state: State; ctx: Context }> {
+  const out = new Map<string, { state: State; ctx: Context }>();
+  const visit = (id: string): State => {
+    const done = out.get(id);
+    if (done) return done.state;
+    const job = wf.jobs[id];
+    if (!job) return 'runs';
+    out.set(id, { state: 'runs', ctx }); // Two jobs that need each other must not loop forever.
+    const own: Context = { ...ctx };
+    const needs = (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String).map((n) => {
+      const state = visit(n);
+      if (state !== 'maybe') own[`needs.${n.toLowerCase()}.result`] = state === 'skipped' ? 'skipped' : 'success';
+      return state;
+    });
+    const waits = !/always\(|cancelled\(|failure\(/i.test(String(job.if ?? ''));
+    const met = condition(job.if, own);
+    const state: State =
+      met === false || (waits && needs.includes('skipped')) ? 'skipped' : met === UNKNOWN || (waits && needs.includes('maybe')) ? 'maybe' : 'runs';
+    out.set(id, { state, ctx: own });
+    return state;
+  };
+  for (const id of Object.keys(wf.jobs)) visit(id);
+  return out;
+}
+
+interface Caller {
+  path: string;
+  names: string[];
+  cancelled: boolean;
+  maybe: boolean;
+  open: boolean;
+}
+
+function expandJobs(wf: Workflow, event: EventName, ctx: Context, repo: Repo, caller: Caller): JobRun[] {
+  const wfCancelled = caller.cancelled || cancelsOldRuns(wf.concurrency, ctx);
+  const states = jobStates(wf, ctx);
   const out: JobRun[] = [];
 
-  for (let changed = true; changed; ) {
-    changed = false;
-    for (const [id, job] of Object.entries(wf.jobs)) {
-      if (skipped.has(id)) continue;
-      const needs = (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String);
-      const survivesSkip = /always\(|cancelled\(|failure\(/.test(String(job.if ?? ''));
-      if (condition(job.if, ctx) === false || (!survivesSkip && needs.some((n) => skipped.has(n)))) {
-        skipped.add(id);
-        changed = true;
-      }
-    }
-  }
-
   for (const [jobId, job] of Object.entries(wf.jobs)) {
-    if (skipped.has(jobId)) continue;
-    const strategy = isDict(job.strategy) ? job.strategy : {};
-    for (const combo of expandMatrix(strategy.matrix, ctx)) {
-      const jobCtx: Context = { ...ctx };
+    const { state, ctx: own } = states.get(jobId)!;
+    if (state === 'skipped') continue;
+    const maybe = caller.maybe || state === 'maybe';
+    const matrix = readMatrix(isDict(job.strategy) ? job.strategy.matrix : undefined, own);
+    const open = caller.open || !matrix.known;
+    for (const combo of matrix.combos) {
+      const jobCtx: Context = { ...own };
       flatten('matrix', combo, jobCtx);
-      const stopped = wfCancelled || cancelsOldRuns(job.concurrency, jobCtx);
-      const names = [...parents.names, typeof job.name === 'string' ? job.name : jobId];
-      const maybe = maybeCaller || condition(job.if, jobCtx) === UNKNOWN;
       if (condition(job.if, jobCtx) === false) continue;
-      const common = { workflow: wf.path, startedBy: parents.path, jobId, fullName: names.join(' / '), event, cancelledByNewerPush: stopped, maybe };
+      const stopped = wfCancelled || cancelsOldRuns(job.concurrency, jobCtx);
+      const names = [...caller.names, typeof job.name === 'string' ? job.name : jobId];
+      const common = { workflow: wf.path, startedBy: caller.path, jobId, fullName: names.join(' / '), event, cancelledByNewerPush: stopped, maybe, open };
 
       if (typeof job.uses === 'string') {
-        const local = /^[.$]\/(\.github\/workflows\/[^@]+)$/.exec(job.uses)?.[1];
-        const target = local && repo.workflows.find((w) => w.path === posix.normalize(local));
+        const path = calledPath(wf.path, job.uses);
+        const target = [...repo.workflows, ...(repo.called ?? [])].find((w) => w.path === path);
         if (target && names.length < 10) {
           const inner: Context = { ...jobCtx };
           const inputs = normaliseOn(target.on).workflow_call?.inputs;
-          if (isDict(inputs)) for (const [k, v] of Object.entries(inputs)) if (isDict(v)) flatten(`inputs.${k.toLowerCase()}`, v.default, inner);
+          if (isDict(inputs)) for (const [k, v] of Object.entries(inputs)) if (isDict(v)) inner[`inputs.${k.toLowerCase()}`] = resolve(v.default, inner);
           if (isDict(job.with)) for (const [k, v] of Object.entries(job.with)) inner[`inputs.${k.toLowerCase()}`] = resolve(v, jobCtx);
-          out.push(...expandJobs(target, event, inner, repo, stopped, maybe, { path: parents.path, names }));
+          out.push(...expandJobs(target, event, inner, repo, { path: caller.path, names, cancelled: stopped, maybe, open }));
         } else {
           const runner = { ...priceRunner(['ubuntu-latest']), label: job.uses, guessed: true };
           out.push({ ...common, runner, timeout: runner.defaultTimeout, timeoutSet: false, external: true });
@@ -272,7 +342,7 @@ export function jobsForPush(repo: Repo, scenario: PushScenario, options: ExpandO
 
   for (let next = queue.shift(); next; next = queue.shift()) {
     const { wf, event } = next;
-    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, false, false, { path: wf.path, names: [] });
+    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, { path: wf.path, names: [], cancelled: false, maybe: false, open: false });
     out.push(...jobs);
     if (jobs.length === 0 || started.has(wf.name)) continue;
     started.add(wf.name);

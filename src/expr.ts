@@ -6,7 +6,16 @@
  * Callers treat an UNKNOWN condition as "this may run", so estimates err on the expensive side.
  */
 export const UNKNOWN = Symbol('unknown');
-export type Value = string | number | boolean | null | typeof UNKNOWN;
+/** Whoever pushes. We know that it is a person and not a bot, but not which one. */
+export const YOU = '(you)';
+/** A list or a map, which only fromJSON() can make. */
+export class Json {
+  readonly value: object;
+  constructor(value: object) {
+    this.value = value;
+  }
+}
+export type Value = string | number | boolean | null | Json | typeof UNKNOWN;
 export type Context = Record<string, Value>;
 
 type Token = { t: 'str' | 'num' | 'id' | 'op'; v: string };
@@ -30,12 +39,17 @@ export const truthy = (v: Value): boolean | typeof UNKNOWN =>
   v === UNKNOWN ? UNKNOWN : !(v === null || v === false || v === '' || v === 0);
 
 const toNumber = (v: Exclude<Value, typeof UNKNOWN>): number =>
-  v === null || v === '' ? 0 : typeof v === 'boolean' ? Number(v) : typeof v === 'number' ? v : Number(v);
+  v === null || v === '' ? 0 : typeof v === 'number' ? v : v instanceof Json ? NaN : Number(v);
 
 function looseEqual(a: Value, b: Value): Value {
   if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
-  if (typeof a === 'string' && typeof b === 'string') return a.toLowerCase() === b.toLowerCase();
+  if (typeof a === 'string' && typeof b === 'string') {
+    const other = a === YOU ? b : b === YOU ? a : undefined;
+    if (other && other !== YOU && !/bot\]?$/i.test(other)) return UNKNOWN;
+    return a.toLowerCase() === b.toLowerCase();
+  }
   if (a === null && b === null) return true;
+  if (a instanceof Json || b instanceof Json) return a === b;
   return typeof a === typeof b ? a === b : toNumber(a) === toNumber(b);
 }
 
@@ -43,9 +57,11 @@ class Parser {
   private i = 0;
   private readonly tokens: Token[];
   private readonly ctx: Context;
-  constructor(tokens: Token[], ctx: Context) {
+  private readonly guess: boolean;
+  constructor(tokens: Token[], ctx: Context, guess: boolean) {
     this.tokens = tokens;
     this.ctx = ctx;
+    this.guess = guess;
   }
 
   parse(): Value {
@@ -67,7 +83,7 @@ class Parser {
       const b = this.and();
       const t = truthy(a);
       // `unknown || 'x'` is how workflows write defaults, so 'x' is the best guess.
-      a = t === true ? a : t === false ? b : truthy(b) === true ? b : UNKNOWN;
+      a = t === true ? a : t === false ? b : this.guess && truthy(b) === true ? b : UNKNOWN;
     }
     return a;
   }
@@ -130,8 +146,21 @@ class Parser {
     if (name === 'always' || name === 'success') return true;
     if (name === 'failure' || name === 'cancelled') return false;
     if (args.includes(UNKNOWN)) return UNKNOWN;
+    const [list] = args;
+    if (name === 'fromjson') return parseJson(list);
+    if (list instanceof Json) {
+      const items = Object.values(list.value).map((v): Value => (v !== null && typeof v === 'object' ? new Json(v) : (v as Value)));
+      if (name === 'contains') {
+        const hits = items.map((v) => looseEqual(v, args[1] ?? null));
+        return hits.includes(true) || (hits.includes(UNKNOWN) ? UNKNOWN : false);
+      }
+      if (name === 'join') return items.map((v) => String(v ?? '')).join(args[1] === undefined ? ',' : String(args[1]));
+      return UNKNOWN;
+    }
+    if (args.some((a) => a instanceof Json)) return UNKNOWN;
+    if (name === 'join') return String(list ?? '');
     const s = args.map((a) => String(a ?? '').toLowerCase());
-    if (name === 'contains') return s[0]!.includes(s[1]!);
+    if (name === 'contains') return args[1] === YOU ? UNKNOWN : s[0]!.includes(s[1]!);
     if (name === 'startswith') return s[0]!.startsWith(s[1]!);
     if (name === 'endswith') return s[0]!.endsWith(s[1]!);
     if (name === 'format') return String(args[0]).replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n) + 1] ?? ''));
@@ -139,24 +168,33 @@ class Parser {
   }
 }
 
-/** Evaluate the inside of a `${{ }}`. Anything we cannot parse is UNKNOWN. */
-export function evaluate(src: string, ctx: Context): Value {
+function parseJson(text: Value | undefined): Value {
+  if (typeof text !== 'string') return text ?? null;
+  const value = JSON.parse(text) as unknown;
+  return value !== null && typeof value === 'object' ? new Json(value) : (value as Value);
+}
+
+/**
+ * Evaluate the inside of a `${{ }}`. Anything we cannot parse is UNKNOWN.
+ * With `guess` off, a default behind an unknown value stays unknown.
+ */
+export function evaluate(src: string, ctx: Context, guess = true): Value {
   try {
-    return new Parser(tokenize(src), ctx).parse();
+    return new Parser(tokenize(src), ctx, guess).parse();
   } catch {
     return UNKNOWN;
   }
 }
 
 /** Evaluate a YAML scalar that may be, or may contain, `${{ }}`. */
-export function resolve(raw: unknown, ctx: Context): Value {
+export function resolve(raw: unknown, ctx: Context, guess = true): Value {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== 'string') return typeof raw === 'number' || typeof raw === 'boolean' ? raw : UNKNOWN;
   const whole = /^\s*\$\{\{((?:(?!\}\}).)*)\}\}\s*$/s.exec(raw);
-  if (whole) return evaluate(whole[1]!, ctx);
+  if (whole) return evaluate(whole[1]!, ctx, guess);
   let unknown = false;
   const text = raw.replace(/\$\{\{(.*?)\}\}/gs, (_, inner: string) => {
-    const v = evaluate(inner, ctx);
+    const v = evaluate(inner, ctx, guess);
     if (v === UNKNOWN) unknown = true;
     return String(v === UNKNOWN ? '' : (v ?? ''));
   });

@@ -7516,11 +7516,16 @@ var import_yaml3 = __toESM(require_dist(), 1);
 
 // src/workflow.ts
 var import_yaml2 = __toESM(require_dist(), 1);
-import { readdirSync, readFileSync as readFileSync2 } from "node:fs";
-import { join as join2, posix } from "node:path";
 
 // src/expr.ts
 var UNKNOWN = /* @__PURE__ */ Symbol("unknown");
+var YOU = "(you)";
+var Json = class {
+  value;
+  constructor(value) {
+    this.value = value;
+  }
+};
 function tokenize(src) {
   const out = [];
   const re = /\s*(?:'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?)(?![\w.])|([A-Za-z_][\w-]*(?:\.(?:[A-Za-z_][\w-]*|\*)|\[(?:'[^']*'|\d+)\])*)|(&&|\|\||[=!<>]=|[!<>(),]))/y;
@@ -7536,20 +7541,27 @@ function tokenize(src) {
   return out;
 }
 var truthy = (v) => v === UNKNOWN ? UNKNOWN : !(v === null || v === false || v === "" || v === 0);
-var toNumber = (v) => v === null || v === "" ? 0 : typeof v === "boolean" ? Number(v) : typeof v === "number" ? v : Number(v);
+var toNumber = (v) => v === null || v === "" ? 0 : typeof v === "number" ? v : v instanceof Json ? NaN : Number(v);
 function looseEqual(a, b) {
   if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
-  if (typeof a === "string" && typeof b === "string") return a.toLowerCase() === b.toLowerCase();
+  if (typeof a === "string" && typeof b === "string") {
+    const other = a === YOU ? b : b === YOU ? a : void 0;
+    if (other && other !== YOU && !/bot\]?$/i.test(other)) return UNKNOWN;
+    return a.toLowerCase() === b.toLowerCase();
+  }
   if (a === null && b === null) return true;
+  if (a instanceof Json || b instanceof Json) return a === b;
   return typeof a === typeof b ? a === b : toNumber(a) === toNumber(b);
 }
 var Parser = class {
   i = 0;
   tokens;
   ctx;
-  constructor(tokens, ctx) {
+  guess;
+  constructor(tokens, ctx, guess) {
     this.tokens = tokens;
     this.ctx = ctx;
+    this.guess = guess;
   }
   parse() {
     const v = this.or();
@@ -7569,7 +7581,7 @@ var Parser = class {
     while (this.take("||")) {
       const b = this.and();
       const t = truthy(a);
-      a = t === true ? a : t === false ? b : truthy(b) === true ? b : UNKNOWN;
+      a = t === true ? a : t === false ? b : this.guess && truthy(b) === true ? b : UNKNOWN;
     }
     return a;
   }
@@ -7632,29 +7644,47 @@ var Parser = class {
     if (name2 === "always" || name2 === "success") return true;
     if (name2 === "failure" || name2 === "cancelled") return false;
     if (args.includes(UNKNOWN)) return UNKNOWN;
+    const [list2] = args;
+    if (name2 === "fromjson") return parseJson(list2);
+    if (list2 instanceof Json) {
+      const items = Object.values(list2.value).map((v) => v !== null && typeof v === "object" ? new Json(v) : v);
+      if (name2 === "contains") {
+        const hits = items.map((v) => looseEqual(v, args[1] ?? null));
+        return hits.includes(true) || (hits.includes(UNKNOWN) ? UNKNOWN : false);
+      }
+      if (name2 === "join") return items.map((v) => String(v ?? "")).join(args[1] === void 0 ? "," : String(args[1]));
+      return UNKNOWN;
+    }
+    if (args.some((a) => a instanceof Json)) return UNKNOWN;
+    if (name2 === "join") return String(list2 ?? "");
     const s = args.map((a) => String(a ?? "").toLowerCase());
-    if (name2 === "contains") return s[0].includes(s[1]);
+    if (name2 === "contains") return args[1] === YOU ? UNKNOWN : s[0].includes(s[1]);
     if (name2 === "startswith") return s[0].startsWith(s[1]);
     if (name2 === "endswith") return s[0].endsWith(s[1]);
     if (name2 === "format") return String(args[0]).replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n) + 1] ?? ""));
     return UNKNOWN;
   }
 };
-function evaluate(src, ctx) {
+function parseJson(text) {
+  if (typeof text !== "string") return text ?? null;
+  const value = JSON.parse(text);
+  return value !== null && typeof value === "object" ? new Json(value) : value;
+}
+function evaluate(src, ctx, guess = true) {
   try {
-    return new Parser(tokenize(src), ctx).parse();
+    return new Parser(tokenize(src), ctx, guess).parse();
   } catch {
     return UNKNOWN;
   }
 }
-function resolve(raw, ctx) {
+function resolve(raw, ctx, guess = true) {
   if (raw === void 0 || raw === null) return null;
   if (typeof raw !== "string") return typeof raw === "number" || typeof raw === "boolean" ? raw : UNKNOWN;
   const whole = /^\s*\$\{\{((?:(?!\}\}).)*)\}\}\s*$/s.exec(raw);
-  if (whole) return evaluate(whole[1], ctx);
+  if (whole) return evaluate(whole[1], ctx, guess);
   let unknown = false;
   const text = raw.replace(/\$\{\{(.*?)\}\}/gs, (_, inner) => {
-    const v = evaluate(inner, ctx);
+    const v = evaluate(inner, ctx, guess);
     if (v === UNKNOWN) unknown = true;
     return String(v === UNKNOWN ? "" : v ?? "");
   });
@@ -7786,58 +7816,66 @@ function parseWorkflow(path, text) {
     concurrency: doc.concurrency
   };
 }
-function loadRepo(root) {
-  const dir = join2(root, ".github", "workflows");
+function parseRepo(files) {
   const repo = { workflows: [], errors: [] };
-  let names;
-  try {
-    names = readdirSync(dir).filter((n) => /\.ya?ml$/.test(n)).sort();
-  } catch {
-    return repo;
-  }
-  for (const name2 of names) {
-    const path = `.github/workflows/${name2}`;
+  for (const { path, text } of files) {
     try {
-      repo.workflows.push(parseWorkflow(path, readFileSync2(join2(dir, name2), "utf8")));
+      repo.workflows.push(parseWorkflow(path, text));
     } catch (e) {
       repo.errors.push({ path, message: e.message.split("\n")[0] });
     }
   }
   return repo;
 }
-function expandMatrix(raw, ctx) {
-  if (!isDict(raw)) return [{}];
-  const { include, exclude, ...axes } = raw;
+function matrixList(raw, ctx) {
+  if (raw === void 0 || raw === null) return { list: void 0, known: true };
+  if (Array.isArray(raw)) return { list: raw, known: true };
+  const value = resolve(raw, ctx);
+  return {
+    list: value instanceof Json && Array.isArray(value.value) ? value.value : void 0,
+    known: resolve(raw, ctx, false) !== UNKNOWN
+  };
+}
+var nameIn = (o, name2) => name2 in o ? name2 : Object.keys(o).find((k) => k.toLowerCase() === name2.toLowerCase());
+function readMatrix(raw, ctx) {
+  if (typeof raw === "string") {
+    const value = resolve(raw, ctx);
+    const known2 = resolve(raw, ctx, false) !== UNKNOWN;
+    return value instanceof Json && isDict(value.value) ? { ...readMatrix(value.value, ctx), known: known2 } : { combos: [{}], known: known2 };
+  }
+  if (!isDict(raw)) return { combos: [{}], known: true };
+  const { include: rawInclude, exclude: rawExclude, ...axes } = raw;
+  const include = matrixList(rawInclude, ctx);
+  const exclude = matrixList(rawExclude, ctx);
+  let known = include.known && exclude.known;
   let combos = [{}];
   let hasAxis = false;
   for (const [key, values] of Object.entries(axes)) {
-    const options = Array.isArray(values) ? values : [resolve(values, ctx)];
+    const axis = matrixList(values, ctx);
+    known &&= axis.known;
+    const options = axis.list ?? [resolve(values, ctx)];
     if (options.length === 0) continue;
     hasAxis = true;
     combos = combos.flatMap((c) => options.map((o) => ({ ...c, [key]: o })));
   }
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  if (Array.isArray(exclude)) {
-    combos = combos.filter(
-      (c) => !exclude.some((x) => isDict(x) && Object.entries(x).every(([k, v]) => same(c[k], v)))
-    );
+  const has = (c, k, v) => same(c[nameIn(c, k) ?? k], v);
+  for (const x of (exclude.list ?? []).filter(isDict)) {
+    combos = combos.filter((c) => !Object.entries(x).every(([k, v]) => has(c, k, v)));
   }
-  if (Array.isArray(include)) {
-    const extra = [];
-    const original = hasAxis ? combos.map((c) => ({ ...c })) : [];
-    for (const inc of include.filter(isDict)) {
-      let merged = false;
-      original.forEach((o, i) => {
-        if (Object.entries(inc).every(([k, v]) => !(k in o) || same(o[k], v))) {
-          Object.assign(combos[i], inc);
-          merged = true;
-        }
-      });
-      if (!merged) extra.push({ ...inc });
-    }
-    combos = hasAxis ? [...combos, ...extra] : extra.length ? extra : [{}];
+  const extra = [];
+  const original = hasAxis ? combos.map((c) => ({ ...c })) : [];
+  for (const inc of (include.list ?? []).filter(isDict)) {
+    let merged = false;
+    original.forEach((o, i) => {
+      if (!Object.entries(inc).every(([k, v]) => nameIn(o, k) === void 0 || has(o, k, v))) return;
+      for (const [k, v] of Object.entries(inc)) combos[i][nameIn(combos[i], k) ?? k] = v;
+      merged = true;
+    });
+    if (!merged) extra.push({ ...inc });
   }
-  return combos.slice(0, 256);
+  combos = hasAxis ? [...combos, ...extra] : extra.length ? extra : [{}];
+  return { combos: combos.slice(0, 256), known };
 }
 function flatten(prefix, value, into) {
   if (isDict(value)) for (const [k, v] of Object.entries(value)) flatten(`${prefix}.${k.toLowerCase()}`, v, into);
@@ -7866,7 +7904,11 @@ function contextFor(event, s, o) {
     "github.event.repository.fork": false,
     "github.event.workflow_run.conclusion": "success",
     "github.event.workflow_run.head_branch": s.branch,
-    "github.event.deleted": false
+    "github.event.deleted": false,
+    "github.actor": YOU,
+    "github.triggering_actor": YOU,
+    "github.event.sender.login": YOU,
+    "github.event.sender.type": "User"
   };
   if (event === "pull_request" || event === "pull_request_target") {
     Object.assign(ctx, {
@@ -7876,6 +7918,11 @@ function contextFor(event, s, o) {
       "github.event.pull_request.number": 1,
       "github.event.number": 1,
       "github.event.pull_request.merged": false,
+      "github.event.pull_request.draft": false,
+      "github.event.pull_request.state": "open",
+      "github.event.pull_request.user.login": YOU,
+      "github.event.pull_request.user.type": "User",
+      "github.event.pull_request.head.repo.fork": Boolean(o.fork),
       "github.event.pull_request.labels.*.name": "",
       "github.event.pull_request.head.ref": s.branch,
       "github.event.pull_request.base.ref": s.defaultBranch
@@ -7884,6 +7931,11 @@ function contextFor(event, s, o) {
   if (o.repository) {
     ctx["github.repository"] = o.repository;
     ctx["github.repository_owner"] = o.repository.split("/")[0];
+    ctx["github.event.repository.full_name"] = o.repository;
+    if (ctx["github.event.action"] === "synchronize") {
+      ctx["github.event.pull_request.head.repo.full_name"] = o.fork ? `${YOU}/fork` : o.repository;
+      ctx["github.event.pull_request.base.repo.full_name"] = o.repository;
+    }
   }
   return ctx;
 }
@@ -7910,44 +7962,63 @@ function runnerLabels(raw, ctx) {
     return v === UNKNOWN || v === null ? String(l) : String(v);
   });
 }
-function expandJobs(wf, event, ctx, repo, cancelled, maybeCaller, parents) {
-  const wfCancelled = cancelled || cancelsOldRuns(wf.concurrency, ctx);
-  const skipped = /* @__PURE__ */ new Set();
+function calledPath(from, uses) {
+  const local = /^[.$]\/(\.github\/workflows\/[^@]+)$/.exec(uses)?.[1];
+  if (!local) return uses;
+  const [, owner = "", ref = ""] = /^([^@]+?\/)\.github\/workflows\/[^@]+(@.+)$/.exec(from) ?? [];
+  return `${owner}${local}${ref}`;
+}
+function jobStates(wf, ctx) {
+  const out = /* @__PURE__ */ new Map();
+  const visit = (id) => {
+    const done = out.get(id);
+    if (done) return done.state;
+    const job = wf.jobs[id];
+    if (!job) return "runs";
+    out.set(id, { state: "runs", ctx });
+    const own = { ...ctx };
+    const needs = (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String).map((n) => {
+      const state2 = visit(n);
+      if (state2 !== "maybe") own[`needs.${n.toLowerCase()}.result`] = state2 === "skipped" ? "skipped" : "success";
+      return state2;
+    });
+    const waits = !/always\(|cancelled\(|failure\(/i.test(String(job.if ?? ""));
+    const met = condition(job.if, own);
+    const state = met === false || waits && needs.includes("skipped") ? "skipped" : met === UNKNOWN || waits && needs.includes("maybe") ? "maybe" : "runs";
+    out.set(id, { state, ctx: own });
+    return state;
+  };
+  for (const id of Object.keys(wf.jobs)) visit(id);
+  return out;
+}
+function expandJobs(wf, event, ctx, repo, caller) {
+  const wfCancelled = caller.cancelled || cancelsOldRuns(wf.concurrency, ctx);
+  const states = jobStates(wf, ctx);
   const out = [];
-  for (let changed = true; changed; ) {
-    changed = false;
-    for (const [id, job] of Object.entries(wf.jobs)) {
-      if (skipped.has(id)) continue;
-      const needs = (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String);
-      const survivesSkip = /always\(|cancelled\(|failure\(/.test(String(job.if ?? ""));
-      if (condition(job.if, ctx) === false || !survivesSkip && needs.some((n) => skipped.has(n))) {
-        skipped.add(id);
-        changed = true;
-      }
-    }
-  }
   for (const [jobId, job] of Object.entries(wf.jobs)) {
-    if (skipped.has(jobId)) continue;
-    const strategy = isDict(job.strategy) ? job.strategy : {};
-    for (const combo of expandMatrix(strategy.matrix, ctx)) {
-      const jobCtx = { ...ctx };
+    const { state, ctx: own } = states.get(jobId);
+    if (state === "skipped") continue;
+    const maybe = caller.maybe || state === "maybe";
+    const matrix = readMatrix(isDict(job.strategy) ? job.strategy.matrix : void 0, own);
+    const open = caller.open || !matrix.known;
+    for (const combo of matrix.combos) {
+      const jobCtx = { ...own };
       flatten("matrix", combo, jobCtx);
-      const stopped = wfCancelled || cancelsOldRuns(job.concurrency, jobCtx);
-      const names = [...parents.names, typeof job.name === "string" ? job.name : jobId];
-      const maybe = maybeCaller || condition(job.if, jobCtx) === UNKNOWN;
       if (condition(job.if, jobCtx) === false) continue;
-      const common = { workflow: wf.path, startedBy: parents.path, jobId, fullName: names.join(" / "), event, cancelledByNewerPush: stopped, maybe };
+      const stopped = wfCancelled || cancelsOldRuns(job.concurrency, jobCtx);
+      const names = [...caller.names, typeof job.name === "string" ? job.name : jobId];
+      const common = { workflow: wf.path, startedBy: caller.path, jobId, fullName: names.join(" / "), event, cancelledByNewerPush: stopped, maybe, open };
       if (typeof job.uses === "string") {
-        const local = /^[.$]\/(\.github\/workflows\/[^@]+)$/.exec(job.uses)?.[1];
-        const target = local && repo.workflows.find((w) => w.path === posix.normalize(local));
+        const path = calledPath(wf.path, job.uses);
+        const target = [...repo.workflows, ...repo.called ?? []].find((w) => w.path === path);
         if (target && names.length < 10) {
           const inner = { ...jobCtx };
           const inputs = normaliseOn(target.on).workflow_call?.inputs;
           if (isDict(inputs)) {
-            for (const [k, v] of Object.entries(inputs)) if (isDict(v)) flatten(`inputs.${k.toLowerCase()}`, v.default, inner);
+            for (const [k, v] of Object.entries(inputs)) if (isDict(v)) inner[`inputs.${k.toLowerCase()}`] = resolve(v.default, inner);
           }
           if (isDict(job.with)) for (const [k, v] of Object.entries(job.with)) inner[`inputs.${k.toLowerCase()}`] = resolve(v, jobCtx);
-          out.push(...expandJobs(target, event, inner, repo, stopped, maybe, { path: parents.path, names }));
+          out.push(...expandJobs(target, event, inner, repo, { path: caller.path, names, cancelled: stopped, maybe, open }));
         } else {
           const runner2 = { ...priceRunner(["ubuntu-latest"]), label: job.uses, guessed: true };
           out.push({ ...common, runner: runner2, timeout: runner2.defaultTimeout, timeoutSet: false, external: true });
@@ -7971,7 +8042,7 @@ function jobsForPush(repo, scenario, options = {}) {
   for (const wf of repo.workflows) for (const event of eventsFor(wf.on, scenario)) queue.push({ wf, event });
   for (let next = queue.shift(); next; next = queue.shift()) {
     const { wf, event } = next;
-    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, false, false, { path: wf.path, names: [] });
+    const jobs = expandJobs(wf, event, contextFor(event, scenario, options), repo, { path: wf.path, names: [], cancelled: false, maybe: false, open: false });
     out.push(...jobs);
     if (jobs.length === 0 || started.has(wf.name)) continue;
     started.add(wf.name);
@@ -8366,8 +8437,8 @@ import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirS
 import { dirname, isAbsolute, join as join4, relative, resolve as resolve3 } from "node:path";
 
 // src/ledger.ts
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync as readFileSync3, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join as join3 } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join as join2 } from "node:path";
 var HOUR = 36e5;
 var DAY = 24 * HOUR;
 var TAGS = "(tags)";
@@ -8381,7 +8452,7 @@ var Ledger = class {
   read() {
     let text;
     try {
-      text = readFileSync3(join3(this.dir, "ledger.jsonl"), "utf8");
+      text = readFileSync2(join2(this.dir, "ledger.jsonl"), "utf8");
     } catch {
       return [];
     }
@@ -8395,7 +8466,7 @@ var Ledger = class {
   }
   append(entry) {
     const entries = [...this.read().filter((e) => e.at > entry.at - KEEP), entry];
-    const path = join3(this.dir, "ledger.jsonl");
+    const path = join2(this.dir, "ledger.jsonl");
     writeFileSync(`${path}.tmp`, entries.map((e) => `${JSON.stringify(e)}
 `).join(""));
     renameSync(`${path}.tmp`, path);
@@ -8409,7 +8480,7 @@ var Ledger = class {
   /** Run `fn` while no other push from this clone is being checked. */
   async locked(fn) {
     mkdirSync(this.dir, { recursive: true });
-    const lock = join3(this.dir, "lock");
+    const lock = join2(this.dir, "lock");
     for (; ; ) {
       try {
         closeSync(openSync(lock, "wx"));
@@ -8430,16 +8501,16 @@ var Ledger = class {
     }
   }
   durations() {
-    const path = join3(this.dir, "durations.json");
+    const path = join2(this.dir, "durations.json");
     try {
-      return existsSync(path) ? JSON.parse(readFileSync3(path, "utf8")) : {};
+      return existsSync(path) ? JSON.parse(readFileSync2(path, "utf8")) : {};
     } catch {
       return {};
     }
   }
   saveDurations(d) {
     mkdirSync(this.dir, { recursive: true });
-    writeFileSync(join3(this.dir, "durations.json"), JSON.stringify(d, null, 1));
+    writeFileSync(join2(this.dir, "durations.json"), JSON.stringify(d, null, 1));
   }
 };
 var withinHour = (e, now) => e.at > now - HOUR;
@@ -8457,6 +8528,19 @@ function overLimit(u, limits) {
     return `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}`;
   }
   return void 0;
+}
+
+// src/repo.ts
+import { readFileSync as readFileSync3, readdirSync } from "node:fs";
+import { join as join3 } from "node:path";
+function loadRepo(root) {
+  let names;
+  try {
+    names = readdirSync(join3(root, ".github", "workflows")).filter((n) => /\.ya?ml$/.test(n)).sort();
+  } catch {
+    names = [];
+  }
+  return parseRepo(names.map((name2) => ({ path: `.github/workflows/${name2}`, text: readFileSync3(join3(root, ".github", "workflows", name2), "utf8") })));
 }
 
 // src/hook.ts
@@ -8596,6 +8680,85 @@ function blownMessage(p, reason, agent) {
   ].join("\n");
 }
 
+// src/remote.ts
+var RemoteError = class extends Error {
+};
+function readSlug(text) {
+  const path = text.trim().replace(/^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/|git@github\.com:)/i, "");
+  const slug = path.split(/[?#]/)[0].split("/").slice(0, 2).join("/").replace(/\.git$/, "");
+  return /^[\w-]+\/[\w.-]+$/.test(slug) ? slug : void 0;
+}
+var API = "https://api.github.com";
+var OWN = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+var MAX_DEPTH = 10;
+async function get(url, o, accept) {
+  const headers = o.token ? { accept, authorization: `Bearer ${o.token}` } : { accept };
+  let res;
+  try {
+    res = await fetch(url, { headers, signal: AbortSignal.timeout(2e4) });
+  } catch {
+    throw new RemoteError("could not reach GitHub. Check your connection and try again.");
+  }
+  if (res.ok || res.status === 404) return res;
+  await res.body?.cancel();
+  if (res.headers.get("x-ratelimit-remaining") === "0") {
+    const wait = Math.ceil((Number(res.headers.get("x-ratelimit-reset")) * 1e3 - Date.now()) / 6e4);
+    throw new RemoteError(`GitHub allows ${res.headers.get("x-ratelimit-limit")} lookups an hour from one place, and they are used up. Try again in ${wait > 1 ? `${wait} minutes` : "a minute"}.`);
+  }
+  throw new RemoteError(`GitHub answered with an error (${res.status}). Try again later.`);
+}
+async function fetchRepo(asked, o = {}) {
+  const api = (path) => get(`${o.api ?? API}/repos/${asked}${path}`, o, "application/vnd.github+json");
+  const list2 = async () => {
+    const all = [];
+    for (let page = 1; ; page++) {
+      const res = await api(`/actions/workflows?per_page=100&page=${page}`);
+      if (res.status === 404) throw new RemoteError(`GitHub does not show us a repository called ${asked}. It may be private, or spelled differently.`);
+      const { workflows, total_count: total2 } = await res.json();
+      all.push(...workflows);
+      if (workflows.length === 0 || all.length >= total2) return all;
+    }
+  };
+  const [listed, info] = await Promise.all([list2(), o.token ? api("").then((r) => r.json()) : void 0]);
+  const own = listed.filter((w) => OWN.test(w.path));
+  const [, slug = asked, defaultBranch2 = "main"] = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/blob\/(.+)\/\.github\/workflows\/[^/]+$/.exec(own[0]?.html_url ?? "") ?? [];
+  const active = own.filter((w) => w.state === "active").map((w) => w.path).sort();
+  const reader = info?.private || (o.api ?? API) !== API ? o : {};
+  const files = await Promise.all(active.map(async (path) => ({ path, text: await fetchFile(slug, path, "HEAD", reader) })));
+  const repo = parseRepo(files.filter((f) => f.text !== void 0));
+  repo.called = await fetchCalled(repo, reader);
+  return { slug, defaultBranch: defaultBranch2, publicRepo: !info?.private, repo, disabled: own.filter((w) => w.state !== "active").map((w) => w.path) };
+}
+async function fetchFile(slug, path, ref, o) {
+  const file = path.split("/").map(encodeURIComponent).join("/");
+  const url = o.token ? `${o.api ?? API}/repos/${slug}/contents/${file}?ref=${encodeURIComponent(ref)}` : `https://raw.githubusercontent.com/${slug}/${ref.split("/").map(encodeURIComponent).join("/")}/${file}`;
+  const res = await get(url, o, "application/vnd.github.raw+json");
+  return res.ok ? res.text() : void 0;
+}
+async function fetchCalled(repo, o) {
+  const found = /* @__PURE__ */ new Map();
+  const read = async (uses) => {
+    const [, slug, path, ref] = /^([\w-]+\/[\w.-]+)\/(\.github\/workflows\/[^/@]+)@(.+)$/.exec(uses) ?? [];
+    try {
+      const text = slug && await fetchFile(slug, path, ref, o);
+      return text ? parseWorkflow(uses, text) : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  let level = repo.workflows;
+  for (let depth = 1; depth < MAX_DEPTH && level.length > 0; depth++) {
+    const uses = level.flatMap((wf) => Object.values(wf.jobs).flatMap((job) => typeof job.uses === "string" ? [calledPath(wf.path, job.uses)] : []));
+    const fresh = [...new Set(uses)].filter((u) => !u.startsWith(".github/") && !found.has(u));
+    level = [];
+    for (const [i, wf] of (await Promise.all(fresh.map(read))).entries()) {
+      found.set(fresh[i], wf);
+      if (wf) level.push(wf);
+    }
+  }
+  return [...found.values()].filter((wf) => wf !== void 0);
+}
+
 // src/report.ts
 async function fetchHistory(gh, since, maxRuns = 1e3) {
   const runs = (await gh.runsSince(since)).slice(0, maxRuns);
@@ -8651,62 +8814,78 @@ function buildReport(history2, publicRepo, now) {
 }
 
 // src/scan.ts
+function countJobs(jobs) {
+  const maybe = jobs.filter((j) => j.maybe).length;
+  const open = jobs.some((j) => j.open);
+  const about = maybe && open ? "about " : maybe ? "up to " : open ? "at least " : "";
+  const notes = [];
+  if (maybe) notes.push(`${maybe} of them may be skipped, depending on conditions that are only known at run time.`);
+  if (open) notes.push("A script builds part of the list at run time, so there may be many more.");
+  return { text: `${about}${jobs.length} job${jobs.length === 1 ? "" : "s"}`, notes };
+}
 function scan(repo, o) {
   const jobs = jobsForPush(repo, o.scenario, o);
+  const cost = o.asPrivate ? { ...o, publicRepo: false } : o;
   const findings = [];
-  const file = (path) => path.replace(".github/workflows/", "");
+  const file = (path) => path.replace(/^\.github\/workflows\//, "");
   const hosted = jobs.filter((j) => !j.runner.selfHosted);
   const byJob = Map.groupBy(hosted, (j) => `${j.workflow}::${j.jobId}`);
   for (const group of byJob.values()) {
     const j = group[0];
     const where = `${file(j.workflow)} \u203A ${j.jobId}`;
     if (j.external) {
-      findings.push({ level: "info", where, problem: `runs a workflow from another repository (${j.runner.label}), so its cost is a guess`, fixable: false });
+      findings.push({ rule: "other-repository", level: "info", where, problem: `runs a workflow from another repository (${j.runner.label}), so its cost is a guess`, fixable: false });
       continue;
     }
     if (!j.timeoutSet) {
       const machines = group.length === 1 ? "" : ` on each of ${group.length} machines`;
       findings.push({
+        rule: "no-timeout",
         level: "high",
         where,
         problem: `no timeout-minutes, so a stuck job runs ${j.runner.defaultTimeout >= 60 ? `${j.runner.defaultTimeout / 60} hours` : `${j.runner.defaultTimeout} minutes`}${machines}`,
-        usd: worstCost(group, o),
-        fixable: true
+        usd: worstCost(group, cost),
+        fixable: j.workflow.startsWith(".github/")
       });
+    }
+    if (j.open) {
+      findings.push({ rule: "open-matrix", level: "info", where, problem: "builds its matrix at run time, so there may be many more of these jobs", fixable: false });
     }
     const macs = group.filter((g) => g.runner.macos);
     if (macs.length) {
-      findings.push({ level: "medium", where, problem: `uses macOS on every push, which costs 10 times as much as Linux`, usd: worstCost(macs, o), fixable: false });
+      findings.push({ rule: "macos", level: "medium", where, problem: `uses macOS on every push, which costs 10 times as much as Linux`, usd: worstCost(macs, cost), fixable: false });
     }
     if (group.some((g) => g.runner.guessed)) {
-      findings.push({ level: "info", where, problem: `runner "${j.runner.label}" is not a name we know, so its price is a guess`, fixable: false });
+      findings.push({ rule: "unknown-runner", level: "info", where, problem: `runner "${j.runner.label}" is not a name we know, so its price is a guess`, fixable: false });
     }
   }
-  for (const [path, group] of Map.groupBy(jobs, (j) => j.workflow)) {
+  for (const [path, group] of Map.groupBy(jobs, (j) => j.startedBy)) {
     if (group.some((j) => !j.cancelledByNewerPush && !j.runner.selfHosted)) {
-      findings.push({ level: "high", where: file(path), problem: "old runs keep going after a newer push replaces them", fixable: true });
+      findings.push({ rule: "old-runs", level: "high", where: file(path), problem: "old runs keep going after a newer push replaces them", fixable: true });
     }
-    const events = new Set(group.map((j) => j.event));
-    if (events.has("push") && events.has("pull_request")) {
-      findings.push({ level: "medium", where: file(path), problem: "push and pull_request both fire, so every job runs twice", usd: worstCost(group.filter((j) => j.event === "push"), o), fixable: false });
+    const jobsOf = (event) => group.filter((j) => j.event === event);
+    const onPullRequest = new Set(jobsOf("pull_request").map((j) => j.fullName));
+    const twice = jobsOf("push").filter((j) => onPullRequest.has(j.fullName));
+    if (twice.length > 0) {
+      findings.push({ rule: "runs-twice", level: "medium", where: file(path), problem: `push and pull_request both fire, so ${twice.length === jobsOf("push").length ? "every job runs" : "some jobs run"} twice`, usd: worstCost(twice, cost), fixable: false });
     }
   }
   for (const wf of repo.workflows) {
     const schedule = normaliseOn(wf.on).schedule ?? {};
     const crons = Object.values(schedule).map((s) => String(s?.cron ?? ""));
     const daily = crons.filter(Boolean).reduce((sum, c) => sum + runsPerDay(c), 0);
-    if (daily > 24) findings.push({ level: "medium", where: file(wf.path), problem: `runs on a schedule up to ${daily} times a day`, fixable: false });
+    if (daily > 24) findings.push({ rule: "schedule", level: "medium", where: file(wf.path), problem: `runs on a schedule up to ${daily} times a day`, fixable: false });
   }
   const rank = { high: 0, medium: 1, info: 2 };
   findings.sort((a, b) => rank[a.level] - rank[b.level] || (b.usd ?? 0) - (a.usd ?? 0));
   return {
     jobs,
-    perPush: { lowest: lowestCost(jobs, o), expected: expectedCost(jobs, o), worst: worstCost(jobs, o) },
+    perPush: { lowest: lowestCost(jobs, cost), expected: expectedCost(jobs, cost), worst: worstCost(jobs, cost) },
     agentDay: {
       pushes: o.pushes,
       gap: o.gap,
-      expected: burstCost(jobs, o.pushes, o.gap, (j) => expectedMinutes(j, o), o),
-      worst: burstCost(jobs, o.pushes, o.gap, (j) => j.timeout, o)
+      expected: burstCost(jobs, o.pushes, o.gap, (j) => expectedMinutes(j, cost), cost),
+      worst: burstCost(jobs, o.pushes, o.gap, (j) => j.timeout, cost)
     },
     findings
   };
@@ -8721,6 +8900,7 @@ var dim = (s) => paint("dim", s);
 var red = (s) => paint(["bold", "red"], s);
 var yellow = (s) => paint("yellow", s);
 var green = (s) => paint("green", s);
+var SELF = process.env.npm_command === "exec" ? "npx github:rajak73/pushfuse" : "pushfuse";
 function table(rows) {
   const widths = (rows[0] ?? []).map((_, c) => Math.max(...rows.map((r) => (r[c] ?? "").length)));
   return rows.map((r) => `  ${r.map((cell, c) => c ? cell.padStart(widths[c]) : cell.padEnd(widths[c])).join("   ")}`).join("\n");
@@ -8732,6 +8912,7 @@ var HELP = `${bold("pushfuse")}: a fuse for your CI bill
 
   ${bold("init")}     Scan, then fix, guard and arm in one go. Asks before it changes anything.
   ${bold("scan")}     What one push can cost, and what makes it expensive. Works offline.
+           Add owner/name to look at a repository on GitHub instead of this one.
   ${bold("fix")}      Add missing time limits and stop outdated runs. Shows the change first.
   ${bold("arm")}      Install a git hook that stops pushes once a limit is reached.
   ${bold("guard")}    Put the same limit in front of your jobs on GitHub. Shows the change first.
@@ -8803,41 +8984,50 @@ var needGit = () => {
 var ledger = () => new Ledger(stateDir(cwd));
 var count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 var print = (s = "") => console.log(s);
-function runScan(next = true) {
+async function runScan(name2, next = true) {
+  let remote;
+  if (name2 !== void 0) {
+    const slug = readSlug(name2);
+    if (!slug) throw new UserError(`"${name2}" is not a repository. Write it as owner/name`);
+    remote = await fetchRepo(slug, { token: findToken(process.env), api: process.env.GITHUB_API_URL });
+  }
   const root = repoRoot(cwd);
-  const repo = loadRepo(root);
+  const repo = remote?.repo ?? loadRepo(root);
   if (repo.workflows.length === 0 && repo.errors.length === 0) {
-    print("No workflows found in .github/workflows, so pushes here cost nothing.");
+    print(`No workflows ${remote ? `run in ${remote.slug}` : "found in .github/workflows"}, so pushes ${remote ? "there" : "here"} cost nothing.`);
     return;
   }
-  const config = loadConfig(root);
-  const publicRepo = opt.public ?? config.publicRepo;
-  const base = defaultBranch(cwd);
+  const config = remote ? DEFAULTS : loadConfig(root);
+  const publicRepo = opt.public ?? remote?.publicRepo ?? config.publicRepo;
+  const asPrivate = remote?.publicRepo && !opt.public;
+  const base = remote?.defaultBranch ?? defaultBranch(cwd);
   const branch = opt.branch ?? "feature/example";
-  const durations = inGit() ? ledger().durations() : {};
+  const durations = !remote && inGit() ? ledger().durations() : {};
   const result = scan(repo, {
     scenario: { branch, defaultBranch: base, pullRequest: branch !== base },
     pushes: number("pushes", 50),
     gap: number("gap", 5),
     publicRepo,
+    asPrivate,
     assumeMinutes: config.assumeMinutes,
     durations,
-    repository: originSlug(cwd)
+    repository: remote?.slug ?? originSlug(cwd)
   });
   const max = opt["max-usd"] === void 0 ? Infinity : number("max-usd", 0);
   if (result.perPush.worst > max) process.exitCode = 1;
   if (opt.json) {
-    print(JSON.stringify({ ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
+    print(JSON.stringify({ ...remote && { repository: remote.slug, disabled: remote.disabled }, ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
     return;
   }
   const { jobs, perPush, agentDay } = result;
   const target = branch === base ? `to ${base}` : "to a branch with an open pull request";
+  const { text, notes } = countJobs(jobs);
   print();
-  const maybe = jobs.filter((j) => j.maybe).length;
-  print(bold(`One push ${target} starts ${maybe ? "up to " : ""}${count(jobs.length, "job")}.`));
-  if (maybe) print(dim(`${maybe} of them may be skipped, depending on conditions that are only known at run time.`));
+  print(bold(`${remote ? `${remote.slug}: one` : "One"} push ${target} starts ${text}.`));
+  if (remote?.disabled.length) notes.push(`${count(remote.disabled.length, "workflow")} switched off on GitHub, so not counted.`);
+  for (const note of notes) print(dim(note));
   print();
-  if (publicRepo && perPush.worst === 0) {
+  if (publicRepo && !asPrivate && perPush.worst === 0) {
     print("They cost nothing, because standard runners are free in public repositories.");
     return;
   }
@@ -8856,9 +9046,12 @@ ${bold("What makes it expensive")}`);
   if (result.findings.length > shown.length) print(dim(`  and ${result.findings.length - shown.length} more, see --json`));
   for (const e of repo.errors) print(`  ${yellow("SKIP")}  ${e.path}: ${e.message}`);
   print();
-  if (next && result.findings.some((f) => f.fixable)) print(`Next: ${bold("pushfuse fix")} shows a repair, and ${bold("pushfuse arm")} stops runaway pushes.`);
-  else if (next) print(`Next: ${bold("pushfuse arm")} stops runaway pushes.`);
-  if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "pushfuse report" once to use your real run times.`));
+  const where = remote ? "in a clone, " : "";
+  if (next && result.findings.some((f) => f.fixable)) print(`Next: ${where}${bold(`${SELF} fix`)} shows a repair, and ${bold(`${SELF} arm`)} stops runaway pushes.`);
+  else if (next) print(`Next: ${where}${bold(`${SELF} arm`)} stops runaway pushes.`);
+  if (asPrivate) print(dim(`This repository is public, so standard runners are free. The dollars show what a private one would pay (prices checked ${PRICES_CHECKED_ON}).`));
+  if (remote) return;
+  if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "${SELF} report" once to use your real run times.`));
   if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
 }
 function planFixes(repo) {
@@ -8905,7 +9098,7 @@ function showEdits(fixes, command, nothing, next) {
     print(green(`Changed ${files}.`) + ` ${next}`);
     return;
   }
-  print(`Run ${bold(`pushfuse ${command} --write`)} to change ${files}.`);
+  print(`Run ${bold(`${SELF} ${command} --write`)} to change ${files}.`);
   process.exitCode = 1;
 }
 async function agree(question) {
@@ -8923,7 +9116,7 @@ async function agree(question) {
 }
 async function runInit() {
   needGit();
-  runScan(false);
+  await runScan(void 0, false);
   const repo = loadRepo(repoRoot(cwd));
   if (repo.workflows.length === 0) return;
   const fixed = planFixes(repo);
@@ -8936,7 +9129,7 @@ async function runInit() {
   const changed = guarded.filter((f, i) => f.text !== repo.workflows[i].text);
   const files = count(changed.length, "file");
   if (!await agree(changed.length ? `Change ${files} and install the push hook?` : "Install the push hook?")) {
-    print(`Nothing was changed. Run ${bold("pushfuse init --yes")} to make these changes.`);
+    print(`Nothing was changed. Run ${bold(`${SELF} init --yes`)} to make these changes.`);
     return;
   }
   save(changed);
@@ -8974,7 +9167,7 @@ function runArm() {
     ["One branch in 24 hours", usd(limits.usdPerBranchPerDay)],
     ["The whole repository in 24 hours", usd(limits.usdPerDay)]
   ]));
-  print(dim(`Change the limits in ${CONFIG_FILE}. Run "pushfuse disarm" to remove the hook.`));
+  print(dim(`Change the limits in ${CONFIG_FILE}. Run "${SELF} disarm" to remove the hook.`));
 }
 async function runPrePush() {
   try {
@@ -9037,7 +9230,7 @@ async function runReport() {
   print(`
 ${bold(slug)}, last ${count(days, "day")}: ${count(r.runs, "run")}, ${count(r.total.minutes, "minute")}, ${bold(usd(r.total.usd))}`);
   if (publicRepo) print(dim("This repository is public, so standard runners are free. The dollars show what a private one would pay."));
-  if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold("pushfuse fix")} stops that.`);
+  if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold(`${SELF} fix`)} stops that.`);
   const section = (title, lines) => {
     print(`
 ${bold(title)}`);
@@ -9060,7 +9253,7 @@ async function runStop() {
   for (const r of runs) print(`  ${clip(r.name, 30)}  ${dim(clip(r.head_branch ?? "", 40))}  ${r.status}`);
   if (!opt.yes) {
     print(`
-Run ${bold("pushfuse stop --yes")} to cancel ${runs.length === 1 ? "this run" : `these ${runs.length} runs`}.`);
+Run ${bold(`${SELF} stop --yes`)} to cancel ${runs.length === 1 ? "this run" : `these ${runs.length} runs`}.`);
     return;
   }
   const results = await Promise.allSettled(runs.map((r) => gh.cancel(r.id)));
@@ -9074,7 +9267,7 @@ Asked GitHub to cancel ${runs.length - failed.length} of ${runs.length}.`));
 }
 var commands = {
   init: runInit,
-  scan: runScan,
+  scan: () => runScan(positionals[1]),
   fix: runFix,
   arm: runArm,
   guard: runGuard,
@@ -9090,7 +9283,7 @@ var commands = {
 };
 var name = positionals[0] ?? (opt.help || opt.version ? "" : "scan");
 try {
-  if (opt.version) print("1.0.0");
+  if (opt.version) print("1.1.0");
   else if (opt.help || name === "help") print(HELP);
   else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);
   else await commands[name]();

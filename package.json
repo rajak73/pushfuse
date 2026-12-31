@@ -2,6 +2,8 @@
   "name": "pushfuse",
   "version": "1.0.0",
   "description": "A fuse for your CI bill. Stops coding agents from burning through GitHub Actions minutes, before the push leaves your machine.",
+  "homepage": "https://github.com/rajak73/pushfuse#readme",
+  "bugs": "https://github.com/rajak73/pushfuse/issues",
   "type": "module",
   "bin": {
     "pushfuse": "dist/pushfuse.js"
@@ -21,7 +23,9 @@
     "build": "node scripts/build.mjs",
     "test": "node --test \"test/*.test.ts\"",
     "check": "npm run typecheck && npm run build && npm test",
-    "demo": "npm run build && node scripts/demo.mjs"
+    "demo": "npm run build && node scripts/demo.mjs",
+    "page": "node scripts/page.mjs",
+    "prepublishOnly": "npm run check"
   },
   "keywords": [
     "github-actions",

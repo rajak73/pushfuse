@@ -1,11 +1,13 @@
 # pushfuse
 
+[![GitHub Marketplace](https://img.shields.io/badge/GitHub_Marketplace-pushfuse-c4470f?logo=github&logoColor=white)](https://github.com/marketplace/actions/pushfuse)
+[![Release](https://img.shields.io/github/v/release/rajak73/pushfuse?label=release)](https://github.com/rajak73/pushfuse/releases/latest)
 [![CI](https://github.com/rajak73/pushfuse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rajak73/pushfuse/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **A fuse for your CI bill.** Coding agents push all day, and every push can start your whole GitHub Actions pipeline. pushfuse tells you what one push can cost, and stops the pushes when a branch goes over its budget.
 
-![pushfuse scan shows what one push can cost, then the hook stops an agent's push](docs/demo.svg)
+![pushfuse scan shows what one push can cost, then the hook stops an agent's push](https://raw.githubusercontent.com/rajak73/pushfuse/main/docs/demo.svg)
 
 In December 2026 a developer [reported a GitHub bill of about $35,000](https://news.sulat.com/2026/12/19/github-actions-agent-bill/) after coding agents triggered builds on personal projects. GitHub's budgets can stop spending for an account or a repository, which also stops everyone else's work. They can't stop one runaway branch. pushfuse can.
 
@@ -157,7 +159,7 @@ Run `pushfuse report` once, and the hook uses your real run times in place of th
 
 ## How common is this?
 
-We scanned the workflows of 39 well-known open-source projects. In 35 of them, at least one job has no time limit, so it can run for 6 hours when it hangs. Those projects are public and pay nothing for standard runners. A private repository that copies their setup would. [See the numbers and how to repeat them.](docs/survey.md)
+We scanned the workflows of 39 well-known open-source projects. In 35 of them, at least one job has no time limit, so it can run for 6 hours when it hangs. Those projects are public and pay nothing for standard runners. A private repository that copies their setup would. [See every project](https://rajak73.github.io/pushfuse/), or [the data and how to repeat it](docs/survey.md).
 
 ## What's next
 

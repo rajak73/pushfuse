@@ -73,14 +73,139 @@ test('the action holds under the limits and blows over them', async (t) => {
   const jobs = { 1: [makeJob(1, 1)], 2: [makeJob(90, 9.5)], 3: [makeJob(100, 50)] };
   const ok = await runAction(t, routes(runs, jobs));
   assert.equal(ok.code, 0, ok.out);
-  assert.equal(ok.output, 'blown=false\n');
+  assert.equal(ok.output, 'blown=false\npartial=false\n');
   assert.match(ok.summary, /This branch in 24 hours \| \$0\.07 \| \$20\.00/);
   assert.match(ok.summary, /repository in 24 hours \| \$0\.37/);
 
   const blown = await runAction(t, routes(runs, jobs), { 'usd-per-branch-per-day': '0.05' });
   assert.equal(blown.code, 1);
-  assert.equal(blown.output, 'blown=true\n');
+  assert.equal(blown.output, 'blown=true\npartial=true\n');
   assert.match(blown.out, /::error title=Fuse blown::Stopped because this branch would reach \$0\.07/);
+});
+
+const jobCalls = (calls: string[]) => calls.filter((call) => call.endsWith('/jobs'));
+
+test('the fuse bounds job requests across a busy day and still counts every recent push', async (t) => {
+  const runs = Array.from({ length: 300 }, (_, i) => makeRun(i + 1, 2 + i, { head_branch: 'other' }));
+  runs[0]!.head_branch = 'feature/x';
+  runs[1]!.head_branch = 'feature/x';
+  runs[299]!.head_branch = 'feature/x';
+  const jobs = Object.fromEntries(runs.map((r) => [r.id, [makeJob(5, 1)]]));
+  const r = await runAction(t, routes(runs, jobs), {}, { repository: { private: false } });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(jobCalls(r.calls).length, 100);
+  assert.equal(r.calls.filter((c) => c.endsWith('/actions/runs')).length, 4);
+  assert.match(r.summary, /counted 100 of 300 runs/i);
+  assert.match(r.summary, /lower bound/);
+  assert.match(r.output, /^partial=true$/m);
+
+  const small = await runAction(t, routes(runs, jobs), { 'max-job-requests': '4' });
+  assert.deepEqual(jobCalls(small.calls).map((c) => c.split('/').at(-2)), ['1', '2', '300', '3']);
+  assert.match(small.summary, /in an hour \| 2 \|/);
+  assert.match(small.summary, /counted 4 of 300 runs/i);
+
+  const tiny = await runAction(t, routes(runs, jobs), { 'max-job-requests': '1' });
+  assert.equal(jobCalls(tiny.calls).length, 1);
+  assert.match(tiny.summary, /in an hour \| 2 \|/);
+  assert.match(tiny.output, /^partial=true$/m);
+});
+
+test('an hourly limit still stops the run when the job budget is zero', async (t) => {
+  const runs = [makeRun(1, 2), makeRun(2, 3)];
+  const r = await runAction(t, routes(runs, {}), { 'max-job-requests': '0', 'pushes-per-hour': '1' });
+  assert.equal(r.code, 1);
+  assert.equal(jobCalls(r.calls).length, 0);
+  assert.match(r.summary, /push 2 to the branch in an hour/);
+});
+
+test('low remaining quota stops job reads, including before the first one', async (t) => {
+  const runs = [makeRun(1, 2), makeRun(2, 3)];
+  const headers = { 'x-ratelimit-remaining': '199' };
+  const low: Route = (url) => url.pathname.endsWith('/actions/runs') ? { headers, body: { workflow_runs: runs } } : undefined;
+  const held = await runAction(t, routes(runs, {}, low));
+  assert.equal(held.code, 0);
+  assert.equal(jobCalls(held.calls).length, 0);
+  assert.match(held.summary, /rate limit/i);
+  assert.match(held.output, /^partial=true$/m);
+
+  const first: Route = (url) => url.pathname.endsWith('/jobs') ? { headers, body: { jobs: [makeJob(20, 9.5)] } } : undefined;
+  const stopped = await runAction(t, routes(runs, {}, first));
+  assert.equal(jobCalls(stopped.calls).length, 1);
+  assert.match(stopped.summary, /counted 1 of 2 runs/i);
+  assert.match(stopped.summary, /rate limit/i);
+  assert.match(stopped.summary, /This branch in 24 hours \| \$0\.06/);
+});
+
+test('a missing or malformed header does not replenish the last known quota', async (t) => {
+  for (const remaining of [undefined, 'invalid']) {
+    const headers = remaining === undefined ? undefined : { 'x-ratelimit-remaining': remaining };
+    const limited: Route = (url) => {
+      if (url.pathname.endsWith('/actions/runs')) return {
+        headers: { 'x-ratelimit-remaining': '201' },
+        body: { workflow_runs: [makeRun(1, 2), makeRun(2, 3)] },
+      };
+      if (url.pathname.endsWith('/jobs')) return { headers, body: { jobs: [] } };
+    };
+    const r = await runAction(t, limited);
+    assert.equal(jobCalls(r.calls).length, 1);
+    assert.match(r.summary, /rate limit/i);
+    assert.match(r.output, /^partial=true$/m);
+  }
+});
+
+test('a second page costs another request even on this branch', async (t) => {
+  const runs = [makeRun(1, 2)];
+  const pages: Route = (url) => url.pathname.endsWith('/jobs') ? {
+    body: { total_count: 101, jobs: Array(url.searchParams.get('page') === '1' ? 100 : 1).fill(makeJob(10, 1)) },
+  } : undefined;
+  const limited = await runAction(t, routes(runs, {}, pages), { 'max-job-requests': '1' });
+  assert.equal(jobCalls(limited.calls).length, 1);
+  assert.equal(limited.code, 0);
+  assert.match(limited.summary, /Job request budget reached/);
+  assert.match(limited.output, /^partial=true$/m);
+  assert.match(limited.summary, /counted 0 of 1 runs in full/i);
+  const full = await runAction(t, routes(runs, {}, pages), { 'max-job-requests': '2' });
+  assert.equal(jobCalls(full.calls).length, 2);
+  assert.match(full.output, /^partial=false$/m);
+  assert.doesNotMatch(full.summary, /lower bound/);
+});
+
+test('a limit reached on the first page stops before a failing second page', async (t) => {
+  const pages: Route = (url) => {
+    if (!url.pathname.endsWith('/jobs')) return;
+    if (url.searchParams.get('page') === '2') return { status: 500, body: {} };
+    return { body: { total_count: 101, jobs: Array(100).fill(makeJob(10, 0.5)) } };
+  };
+  const api = routes([makeRun(1, 10)], {}, pages);
+  const blown = await runAction(t, api, { 'usd-per-day': '0.1' });
+  assert.equal(blown.code, 1);
+  assert.equal(jobCalls(blown.calls).length, 1);
+  assert.match(blown.output, /^partial=true$/m);
+  assert.match(blown.summary, /this repository would reach/);
+
+  const unknown = await runAction(t, api);
+  assert.equal(unknown.code, 0);
+  assert.equal(jobCalls(unknown.calls).length, 2);
+  assert.match(unknown.out, /could not check::GitHub answered 500/);
+  assert.match(unknown.summary, /counted 0 of 1 runs in full/i);
+  assert.match(unknown.summary, /This branch in 24 hours \| \$0\.60/);
+  assert.equal(unknown.output, 'blown=false\npartial=true\n');
+});
+
+test('the last available request can finish an exact page without probing for another', async (t) => {
+  const last: Route = (url) => url.pathname.endsWith('/jobs') ? {
+    headers: { 'x-ratelimit-remaining': '200' },
+    body: { total_count: 100, jobs: Array(100).fill(makeJob(10, 0.5)) },
+  } : undefined;
+  const r = await runAction(t, routes([makeRun(1, 10)], {}, last), { 'max-job-requests': '1' });
+  assert.equal(jobCalls(r.calls).length, 1);
+  assert.match(r.output, /^partial=false$/m);
+});
+
+test('a fractional job request budget is a settings error', async (t) => {
+  const r = await runAction(t, routes([], {}), { 'max-job-requests': '1.5' });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /max-job-requests/);
 });
 
 test('the action counts pushes, not workflows, and stops before reading any job', async (t) => {
@@ -124,6 +249,7 @@ test('the action lets the build go on when GitHub does not answer', async (t) =>
   const r = await runAction(t, () => ({ status: 500, body: {} }));
   assert.equal(r.code, 0);
   assert.match(r.out, /::warning title=pushfuse could not check::GitHub answered 500/);
+  assert.equal(r.output, 'blown=false\npartial=true\n');
 });
 
 test('the action fails on a setting it cannot read, because a silent limit is no limit', async (t) => {

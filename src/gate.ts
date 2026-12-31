@@ -4,6 +4,8 @@ import { type Usage, overLimit } from './limits.ts';
 import { branchKey } from './report.ts';
 
 const HOUR = 3_600_000;
+const RATE_LIMIT_RESERVE = 200;
+export const DEFAULT_JOB_REQUESTS = 100;
 
 export interface GateInput {
   branch: string;
@@ -14,12 +16,17 @@ export interface GateInput {
   limits: Config['limits'];
   defaultBranch?: string;
   publicRepo: boolean;
+  maxJobRequests?: number;
   now?: number;
 }
 
 export interface GateResult {
   usage: Usage;
   reason?: string;
+  /** Why the costs are lower bounds, if not all runs were counted. */
+  partial?: string;
+  /** A job request failed. Keep the totals and warn without blocking the build. */
+  warning?: string;
   /** The limits that applied, which are fewer on the default branch. */
   limits: Config['limits'];
 }
@@ -44,15 +51,43 @@ export async function gate(gh: GitHub, input: GateInput): Promise<GateResult> {
 
   let reason = check();
   const ordered = [...onBranch, ...runs.filter((r) => !onBranch.includes(r))];
-  for (let i = 0; i < ordered.length && !reason; i += 10) {
-    const batch = ordered.slice(i, i + 10);
-    const jobs = await Promise.all(batch.map((r) => gh.jobs(r.id)));
-    batch.forEach((run, n) => {
-      const spent = jobs[n]!.reduce((s, j) => s + billJob(j, input.publicRepo, now).usd, 0);
+  let budget = input.maxJobRequests ?? DEFAULT_JOB_REQUESTS;
+  let counted = 0;
+  let stopped: string | undefined;
+  let warning: string | undefined;
+  const takePage = (): boolean => {
+    if (gh.rateLimitRemaining <= RATE_LIMIT_RESERVE) stopped = 'Near the GitHub API rate limit.';
+    else if (budget === 0) stopped = 'Job request budget reached.';
+    else {
+      budget--;
+      return true;
+    }
+    return false;
+  };
+
+  // Check the cost and quota after each page, before another request can fail.
+  for (const run of ordered) {
+    if (reason || stopped) break;
+    for (let page = 1; !reason && takePage(); page++) {
+      const result = await gh.jobPage(run.id, page).catch((error: Error) => {
+        warning = error.message;
+        stopped = 'GitHub could not return all jobs.';
+      });
+      if (!result) break;
+      const { jobs, more } = result;
+      const spent = jobs.reduce((s, j) => s + billJob(j, input.publicRepo, now).usd, 0);
       usage.repoUsd += spent;
       if (branchKey(run).toLowerCase() === mine) usage.branchUsd += spent;
-    });
-    reason = check();
+      reason = check();
+      if (!more) {
+        counted++;
+        break;
+      }
+    }
   }
-  return { usage, reason, limits };
+
+  const partial = counted < runs.length
+    ? `${stopped ?? 'Counting stopped at the first limit.'} Counted ${counted} of ${runs.length} runs in full. Costs are lower bounds.`
+    : undefined;
+  return { usage, reason, limits, partial, warning };
 }

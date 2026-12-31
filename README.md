@@ -110,7 +110,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: rajak73/pushfuse@main  # or pin a commit
+      - uses: rajak73/pushfuse@v1    # or pin a commit
 
   test:
     needs: fuse                 # never starts when the fuse has blown

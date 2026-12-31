@@ -35,7 +35,7 @@ test('init --yes fixes and guards the workflow in one write, and arms the hook',
 
   const text = readFileSync(join(work, '.github/workflows/ci.yml'), 'utf8');
   assert.match(text, /cancel-in-progress: true/);
-  assert.match(text, /uses: rajak73\/pushfuse@main/);
+  assert.match(text, /uses: rajak73\/pushfuse@v1/);
   assert.match(text, /needs: fuse\n {4}runs-on: ubuntu-latest\n {4}timeout-minutes: 30/);
   assert.match(readFileSync(join(work, '.git/hooks/pre-push'), 'utf8'), /installed by pushfuse/);
   assert.doesNotMatch((await cli(['scan'], work)).out, /HIGH|MED/);

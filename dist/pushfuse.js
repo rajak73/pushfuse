@@ -8349,7 +8349,7 @@ function guardWorkflow(wf) {
     "    contents: read",
     "    pull-requests: read",
     "  steps:",
-    `    - uses: ${ACTION}@main`
+    `    - uses: ${ACTION}@v1`
   ];
   edits.unshift({
     line: layout.jobsLine + 1,
@@ -9090,7 +9090,7 @@ var commands = {
 };
 var name = positionals[0] ?? (opt.help || opt.version ? "" : "scan");
 try {
-  if (opt.version) print("0.1.0");
+  if (opt.version) print("1.0.0");
   else if (opt.help || name === "help") print(HELP);
   else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);
   else await commands[name]();

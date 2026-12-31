@@ -2,12 +2,14 @@
  * GitHub-hosted runner prices in USD per minute.
  * Source: https://docs.github.com/en/billing/reference/actions-runner-pricing
  */
-export const PRICES_CHECKED_ON = '2026-12-23';
+export const PRICES_CHECKED_ON = '2026-12-30';
 
 const LINUX_X64: Record<number, number> = { 1: 0.002, 2: 0.006, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 const LINUX_ARM: Record<number, number> = { 2: 0.005, 4: 0.008, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
 const WINDOWS_X64: Record<number, number> = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
-const WINDOWS_ARM: Record<number, number> = { 2: 0.01, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+const WINDOWS_ARM: Record<number, number> = { 2: 0.008, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+
+const GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 
 export interface Runner {
   /** Label as written in the workflow, for example "ubuntu-latest". */
@@ -36,6 +38,12 @@ export function priceRunner(labels: string[]): Runner {
 
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes('self-hosted') || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
+
+  // GPU runners come in one size. Like other user-named larger runners, their price is a guess.
+  if (all.some((x) => x.includes('gpu'))) {
+    const os = all.some((x) => x.includes('windows')) ? 'windows' : 'linux';
+    return { ...base, usdPerMinute: GPU_4_CORE[os], standard: false, guessed: true };
+  }
 
   const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? '';
   if (l === 'ubuntu-slim') return { ...base, usdPerMinute: 0.002, defaultTimeout: SLIM_TIMEOUT };

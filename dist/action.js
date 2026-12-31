@@ -7420,7 +7420,8 @@ function parseConfig(text) {
 var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
 var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
-var WINDOWS_ARM = { 2: 0.01, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var WINDOWS_ARM = { 2: 8e-3, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 var HOSTED_DEFAULT_TIMEOUT = 360;
 var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
@@ -7429,6 +7430,10 @@ function priceRunner(labels) {
   const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
+  if (all.some((x) => x.includes("gpu"))) {
+    const os = all.some((x) => x.includes("windows")) ? "windows" : "linux";
+    return { ...base, usdPerMinute: GPU_4_CORE[os], standard: false, guessed: true };
+  }
   const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? "";
   if (l === "ubuntu-slim") return { ...base, usdPerMinute: 2e-3, defaultTimeout: SLIM_TIMEOUT };
   if (/^macos-/.test(l)) {
@@ -7463,6 +7468,10 @@ var GitHub = class {
   slug;
   token;
   base;
+  remaining = Infinity;
+  get rateLimitRemaining() {
+    return this.remaining;
+  }
   constructor(slug, token, base = process.env.GITHUB_API_URL ?? "https://api.github.com") {
     this.slug = slug;
     this.token = token;
@@ -7479,6 +7488,8 @@ var GitHub = class {
       },
       signal: AbortSignal.timeout(2e4)
     });
+    const left = res.headers.get("x-ratelimit-remaining");
+    this.remaining = Math.min(this.remaining - 1, left && /^\d+$/.test(left) ? Number(left) : Infinity);
     if (!res.ok) {
       await res.body?.cancel();
       const hint = res.status === 404 || res.status === 401 || res.status === 403 ? " (check that the token can read this repository)" : "";
@@ -7518,13 +7529,19 @@ var GitHub = class {
     const byId = new Map(lists.flat().map((run) => [run.id, run]));
     return [...byId.values()].filter((run) => run.status !== "completed").sort((a, b) => b.id - a.id);
   }
-  /** Jobs of every attempt, because re-runs are billed too. */
+  /** Include every attempt, because re-runs are billed too. */
+  async jobPage(runId, page) {
+    const { jobs, total_count } = await this.json(
+      `/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`
+    );
+    return { jobs, more: jobs.length === 100 && (total_count === void 0 || page * 100 < total_count) };
+  }
   async jobs(runId) {
     const out = [];
     for (let page = 1; page <= 10; page++) {
-      const { jobs } = await this.json(`/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`);
+      const { jobs, more } = await this.jobPage(runId, page);
       out.push(...jobs);
-      if (jobs.length < 100) break;
+      if (!more) break;
     }
     return out;
   }
@@ -7577,6 +7594,8 @@ var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ??
 
 // src/gate.ts
 var HOUR = 36e5;
+var RATE_LIMIT_RESERVE = 200;
+var DEFAULT_JOB_REQUESTS = 100;
 async function gate(gh, input2) {
   const now = input2.now ?? Date.now();
   const onDefault = input2.branch === input2.defaultBranch;
@@ -7590,17 +7609,40 @@ async function gate(gh, input2) {
   const check = () => overLimit(usage, limits);
   let reason = check();
   const ordered = [...onBranch, ...runs.filter((r) => !onBranch.includes(r))];
-  for (let i = 0; i < ordered.length && !reason; i += 10) {
-    const batch = ordered.slice(i, i + 10);
-    const jobs = await Promise.all(batch.map((r) => gh.jobs(r.id)));
-    batch.forEach((run, n) => {
-      const spent = jobs[n].reduce((s, j) => s + billJob(j, input2.publicRepo, now).usd, 0);
+  let budget = input2.maxJobRequests ?? DEFAULT_JOB_REQUESTS;
+  let counted = 0;
+  let stopped;
+  let warning;
+  const takePage = () => {
+    if (gh.rateLimitRemaining <= RATE_LIMIT_RESERVE) stopped = "Near the GitHub API rate limit.";
+    else if (budget === 0) stopped = "Job request budget reached.";
+    else {
+      budget--;
+      return true;
+    }
+    return false;
+  };
+  for (const run of ordered) {
+    if (reason || stopped) break;
+    for (let page = 1; !reason && takePage(); page++) {
+      const result = await gh.jobPage(run.id, page).catch((error) => {
+        warning = error.message;
+        stopped = "GitHub could not return all jobs.";
+      });
+      if (!result) break;
+      const { jobs, more } = result;
+      const spent = jobs.reduce((s, j) => s + billJob(j, input2.publicRepo, now).usd, 0);
       usage.repoUsd += spent;
       if (branchKey(run).toLowerCase() === mine) usage.branchUsd += spent;
-    });
-    reason = check();
+      reason = check();
+      if (!more) {
+        counted++;
+        break;
+      }
+    }
   }
-  return { usage, reason, limits };
+  const partial = counted < runs.length ? `${stopped ?? "Counting stopped at the first limit."} Counted ${counted} of ${runs.length} runs in full. Costs are lower bounds.` : void 0;
+  return { usage, reason, limits, partial, warning };
 }
 
 // src/action.ts
@@ -7626,7 +7668,9 @@ function finish(result, publicRepo, note = "") {
     ]
   ];
   const title = reason ? "Fuse blown" : "Fuse holds";
-  const partial = reason ? "\n\nCounting stopped at the first limit, so the real use may be higher." : "";
+  const partial = result.partial ? `
+
+${result.partial}` : "";
   const text = `### ${title}
 
 ${reason ? `Stopped because ${reason}.
@@ -7636,7 +7680,8 @@ ${reason ? `Stopped because ${reason}.
 ${note}` : ""}
 `;
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, text);
-  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${reason ? "true" : "false"}
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${!!reason}
+partial=${!!result.partial}
 `);
 }
 async function main() {
@@ -7650,6 +7695,8 @@ async function main() {
     usdPerBranchPerDay: limit("usd-per-branch-per-day", config.limits.usdPerBranchPerDay),
     usdPerDay: limit("usd-per-day", config.limits.usdPerDay)
   };
+  const maxJobRequests = limit("max-job-requests", DEFAULT_JOB_REQUESTS);
+  if (!Number.isSafeInteger(maxJobRequests)) throw new ConfigError("max-job-requests should be a whole number, 0 or more");
   const publicRepo = event.repository?.private === false;
   const pr = event.pull_request;
   const result = await gate(gh, {
@@ -7657,6 +7704,7 @@ async function main() {
     headRepository: pr?.head.repo?.full_name ?? slug,
     sha: pr?.head.sha ?? env.GITHUB_SHA,
     limits,
+    maxJobRequests,
     // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
     defaultBranch: pr ? void 0 : event.repository?.default_branch,
     publicRepo
@@ -7664,7 +7712,7 @@ async function main() {
   const label = input("override-label");
   if (result.reason && label && pr && (await gh.labels(pr.number)).includes(label)) {
     console.log(`::warning title=pushfuse::${escape(`Over the limit (${result.reason}), but the "${label}" label lets it through.`)}`);
-    finish({ usage: result.usage, limits: result.limits }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
+    finish({ ...result, reason: void 0 }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
     return;
   }
   finish(result, publicRepo);
@@ -7672,7 +7720,8 @@ async function main() {
     const help = label && pr ? ` To run it anyway, add the "${label}" label and re-run this job.` : "";
     console.log(`::error title=Fuse blown::${escape(`Stopped because ${result.reason}.${help}`)}`);
     process.exitCode = 1;
-  } else console.log("Fuse holds.");
+  } else if (result.warning) console.log(`::warning title=pushfuse could not check::${escape(result.warning)}`);
+  else console.log("Fuse holds.");
 }
 try {
   await main();
@@ -7683,6 +7732,6 @@ try {
     process.exitCode = 1;
   } else {
     console.log(`::warning title=pushfuse could not check::${message}`);
-    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, "blown=false\n");
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, "blown=false\npartial=true\n");
   }
 }

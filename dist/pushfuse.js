@@ -7433,11 +7433,12 @@ function loadConfig(root) {
 }
 
 // src/pricing.ts
-var PRICES_CHECKED_ON = "2026-12-23";
+var PRICES_CHECKED_ON = "2026-12-30";
 var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
 var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
-var WINDOWS_ARM = { 2: 0.01, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var WINDOWS_ARM = { 2: 8e-3, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 var HOSTED_DEFAULT_TIMEOUT = 360;
 var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
@@ -7446,6 +7447,10 @@ function priceRunner(labels) {
   const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
+  if (all.some((x) => x.includes("gpu"))) {
+    const os = all.some((x) => x.includes("windows")) ? "windows" : "linux";
+    return { ...base, usdPerMinute: GPU_4_CORE[os], standard: false, guessed: true };
+  }
   const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? "";
   if (l === "ubuntu-slim") return { ...base, usdPerMinute: 2e-3, defaultTimeout: SLIM_TIMEOUT };
   if (/^macos-/.test(l)) {
@@ -8165,6 +8170,10 @@ var GitHub = class {
   slug;
   token;
   base;
+  remaining = Infinity;
+  get rateLimitRemaining() {
+    return this.remaining;
+  }
   constructor(slug, token, base = process.env.GITHUB_API_URL ?? "https://api.github.com") {
     this.slug = slug;
     this.token = token;
@@ -8181,6 +8190,8 @@ var GitHub = class {
       },
       signal: AbortSignal.timeout(2e4)
     });
+    const left = res.headers.get("x-ratelimit-remaining");
+    this.remaining = Math.min(this.remaining - 1, left && /^\d+$/.test(left) ? Number(left) : Infinity);
     if (!res.ok) {
       await res.body?.cancel();
       const hint = res.status === 404 || res.status === 401 || res.status === 403 ? " (check that the token can read this repository)" : "";
@@ -8220,13 +8231,19 @@ var GitHub = class {
     const byId = new Map(lists.flat().map((run) => [run.id, run]));
     return [...byId.values()].filter((run) => run.status !== "completed").sort((a, b) => b.id - a.id);
   }
-  /** Jobs of every attempt, because re-runs are billed too. */
+  /** Include every attempt, because re-runs are billed too. */
+  async jobPage(runId, page) {
+    const { jobs, total_count } = await this.json(
+      `/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`
+    );
+    return { jobs, more: jobs.length === 100 && (total_count === void 0 || page * 100 < total_count) };
+  }
   async jobs(runId) {
     const out = [];
     for (let page = 1; page <= 10; page++) {
-      const { jobs } = await this.json(`/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`);
+      const { jobs, more } = await this.jobPage(runId, page);
       out.push(...jobs);
-      if (jobs.length < 100) break;
+      if (!more) break;
     }
     return out;
   }
@@ -8332,7 +8349,7 @@ function guardWorkflow(wf) {
     "    contents: read",
     "    pull-requests: read",
     "  steps:",
-    `    - uses: ${ACTION}@main`
+    `    - uses: ${ACTION}@v1`
   ];
   edits.unshift({
     line: layout.jobsLine + 1,
@@ -9073,7 +9090,7 @@ var commands = {
 };
 var name = positionals[0] ?? (opt.help || opt.version ? "" : "scan");
 try {
-  if (opt.version) print("0.1.0");
+  if (opt.version) print("1.0.0");
   else if (opt.help || name === "help") print(HELP);
   else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);
   else await commands[name]();

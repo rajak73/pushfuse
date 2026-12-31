@@ -36,7 +36,7 @@ test('puts the fuse first and makes the first jobs wait for it', () => {
         contents: read
         pull-requests: read
       steps:
-        - uses: rajak73/pushfuse@main
+        - uses: rajak73/pushfuse@v1
 
 `,
     )

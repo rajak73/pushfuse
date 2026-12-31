@@ -55,7 +55,7 @@ export function guardWorkflow(wf: Workflow): FileFix {
     '    contents: read',
     '    pull-requests: read',
     '  steps:',
-    `    - uses: ${ACTION}@main`,
+    `    - uses: ${ACTION}@v1`,
   ];
   edits.unshift({
     line: layout.jobsLine + 1,

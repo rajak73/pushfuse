@@ -48,6 +48,12 @@ export class GitHub {
   private readonly slug: string;
   private readonly token: string | undefined;
   private readonly base: string;
+  private remaining = Infinity;
+
+  get rateLimitRemaining(): number {
+    return this.remaining;
+  }
+
   constructor(slug: string, token: string | undefined, base = process.env.GITHUB_API_URL ?? 'https://api.github.com') {
     this.slug = slug;
     this.token = token;
@@ -65,6 +71,8 @@ export class GitHub {
       },
       signal: AbortSignal.timeout(20_000),
     });
+    const left = res.headers.get('x-ratelimit-remaining');
+    this.remaining = Math.min(this.remaining - 1, left && /^\d+$/.test(left) ? Number(left) : Infinity);
     if (!res.ok) {
       await res.body?.cancel();
       const hint = res.status === 404 || res.status === 401 || res.status === 403 ? ' (check that the token can read this repository)' : '';
@@ -109,13 +117,20 @@ export class GitHub {
     return [...byId.values()].filter((run) => run.status !== 'completed').sort((a, b) => b.id - a.id);
   }
 
-  /** Jobs of every attempt, because re-runs are billed too. */
+  /** Include every attempt, because re-runs are billed too. */
+  async jobPage(runId: number, page: number): Promise<{ jobs: Job[]; more: boolean }> {
+    const { jobs, total_count } = await this.json<{ jobs: Job[]; total_count?: number }>(
+      `/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`,
+    );
+    return { jobs, more: jobs.length === 100 && (total_count === undefined || page * 100 < total_count) };
+  }
+
   async jobs(runId: number): Promise<Job[]> {
     const out: Job[] = [];
     for (let page = 1; page <= 10; page++) {
-      const { jobs } = await this.json<{ jobs: Job[] }>(`/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`);
+      const { jobs, more } = await this.jobPage(runId, page);
       out.push(...jobs);
-      if (jobs.length < 100) break;
+      if (!more) break;
     }
     return out;
   }

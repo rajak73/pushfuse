@@ -1,6 +1,6 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { CONFIG_FILE, ConfigError, DEFAULTS, parseConfig } from './config.ts';
-import { type GateResult, gate } from './gate.ts';
+import { DEFAULT_JOB_REQUESTS, type GateResult, gate } from './gate.ts';
 import { GitHub } from './github.ts';
 import { usd } from './limits.ts';
 
@@ -36,10 +36,10 @@ function finish(result: GateResult, publicRepo: boolean, note = ''): void {
         ]),
   ];
   const title = reason ? 'Fuse blown' : 'Fuse holds';
-  const partial = reason ? '\n\nCounting stopped at the first limit, so the real use may be higher.' : '';
+  const partial = result.partial ? `\n\n${result.partial}` : '';
   const text = `### ${title}\n\n${reason ? `Stopped because ${reason}.\n\n` : ''}${rows.join('\n')}${partial}${note ? `\n\n${note}` : ''}\n`;
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, text);
-  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${reason ? 'true' : 'false'}\n`);
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${!!reason}\npartial=${!!result.partial}\n`);
 }
 
 async function main(): Promise<void> {
@@ -55,6 +55,8 @@ async function main(): Promise<void> {
     usdPerBranchPerDay: limit('usd-per-branch-per-day', config.limits.usdPerBranchPerDay),
     usdPerDay: limit('usd-per-day', config.limits.usdPerDay),
   };
+  const maxJobRequests = limit('max-job-requests', DEFAULT_JOB_REQUESTS);
+  if (!Number.isSafeInteger(maxJobRequests)) throw new ConfigError('max-job-requests should be a whole number, 0 or more');
   const publicRepo = event.repository?.private === false;
   const pr = event.pull_request;
   const result = await gate(gh, {
@@ -62,6 +64,7 @@ async function main(): Promise<void> {
     headRepository: pr?.head.repo?.full_name ?? slug,
     sha: pr?.head.sha ?? env.GITHUB_SHA!,
     limits,
+    maxJobRequests,
     // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
     defaultBranch: pr ? undefined : event.repository?.default_branch,
     publicRepo,
@@ -70,7 +73,7 @@ async function main(): Promise<void> {
   const label = input('override-label');
   if (result.reason && label && pr && (await gh.labels(pr.number)).includes(label)) {
     console.log(`::warning title=pushfuse::${escape(`Over the limit (${result.reason}), but the "${label}" label lets it through.`)}`);
-    finish({ usage: result.usage, limits: result.limits }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
+    finish({ ...result, reason: undefined }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
     return;
   }
   finish(result, publicRepo);
@@ -78,7 +81,8 @@ async function main(): Promise<void> {
     const help = label && pr ? ` To run it anyway, add the "${label}" label and re-run this job.` : '';
     console.log(`::error title=Fuse blown::${escape(`Stopped because ${result.reason}.${help}`)}`);
     process.exitCode = 1;
-  } else console.log('Fuse holds.');
+  } else if (result.warning) console.log(`::warning title=pushfuse could not check::${escape(result.warning)}`);
+  else console.log('Fuse holds.');
 }
 
 try {
@@ -91,6 +95,6 @@ try {
   } else {
     // If GitHub is down or a permission is missing, let the build go on and say so.
     console.log(`::warning title=pushfuse could not check::${message}`);
-    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, 'blown=false\n');
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, 'blown=false\npartial=true\n');
   }
 }

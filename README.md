@@ -110,7 +110,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: rajak73/pushfuse@main  # or pin a commit
+      - uses: rajak73/pushfuse@v1    # or pin a commit
 
   test:
     needs: fuse                 # never starts when the fuse has blown
@@ -122,6 +122,10 @@ Two things to know:
 
 - **Make `fuse` a required check.** GitHub skips the jobs behind a failed one, and [a skipped job may not block merging](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 - **To let one pull request through,** add the `pushfuse-override` label and re-run the job.
+
+The action reads jobs for this branch first, then other runs from newest to oldest. Each page of up to 100 jobs costs one request. The `max-job-requests` input caps those requests at 100 by default, even on a busy branch. Set it to 0 to check only pushes. The run list is separate, so this budget never cuts the hourly push count short.
+
+Job reads also stop when GitHub reports 200 or fewer requests left. When the action stops early, it still applies the limits to the jobs already read. The summary shows how many runs were counted in full and the `partial` output is `true`. A partial total can prove a limit was exceeded, but it cannot prove usage is under budget.
 
 ## Limits
 

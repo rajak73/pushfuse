@@ -8196,8 +8196,11 @@ var fixRepo = (repo, durations, timeout) => repo.workflows.map((wf) => editSafel
 // src/git.ts
 import { execFileSync } from "node:child_process";
 import { resolve as resolve2 } from "node:path";
+function gitOutput(cwd2, args, env = process.env) {
+  return execFileSync("git", args, { cwd: cwd2, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 });
+}
 function git(cwd2, ...args) {
-  return execFileSync("git", args, { cwd: cwd2, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 }).trim();
+  return gitOutput(cwd2, args).trim();
 }
 function tryGit(cwd2, ...args) {
   try {
@@ -8214,6 +8217,26 @@ function defaultBranch(cwd2, remote = "origin") {
   for (const name2 of ["main", "master"]) if (tryGit(cwd2, "rev-parse", "--verify", "-q", `refs/remotes/${remote}/${name2}`)) return name2;
   for (const name2 of ["main", "master"]) if (tryGit(cwd2, "rev-parse", "--verify", "-q", `refs/heads/${name2}`)) return name2;
   return "main";
+}
+function changedFiles(cwd2, range) {
+  try {
+    const args = ["diff", "--no-ext-diff", "--name-only", "-z", range, "--"];
+    const files = gitOutput(cwd2, args, { ...process.env, GIT_NO_LAZY_FETCH: "1" }).split("\0").filter(Boolean);
+    return files.length <= 300 ? files : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function pushScenario(cwd2, remote, base, { branch, tag, from, to }) {
+  const pullRequest = tag === void 0 && branch !== base;
+  return {
+    branch: branch ?? base,
+    tag,
+    defaultBranch: base,
+    pullRequest,
+    files: from ? changedFiles(cwd2, `${from}..${to}`) : void 0,
+    prFiles: pullRequest ? changedFiles(cwd2, `refs/remotes/${remote}/${base}...${to}`) : void 0
+  };
 }
 function parseSlug(url) {
   return /[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(url.trim())?.[1];
@@ -8610,11 +8633,6 @@ function parseRefs(stdin) {
   });
   return refs.filter((r) => r.tag !== void 0).length > MAX_TAGS ? refs.filter((r) => r.tag === void 0) : refs;
 }
-function changedFiles(cwd2, range) {
-  const out = tryGit(cwd2, "diff", "--name-only", range);
-  const files = out?.split("\n").filter(Boolean);
-  return files && files.length <= 300 ? files : void 0;
-}
 async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
   const root = repoRoot(cwd2);
   const config = loadConfig(root);
@@ -8629,18 +8647,13 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
   const planned = refs.map((ref) => {
     const entry = { type: "push", at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? "person" };
     if (SKIP_CI.test(tryGit(cwd2, "log", "-1", "--format=%B", ref.localSha) ?? "")) return { ...entry, usd: 0, jobs: 0 };
-    const jobs = jobsForPush(
-      repo,
-      {
-        branch: ref.branch ?? base,
-        tag: ref.tag,
-        defaultBranch: base,
-        pullRequest: ref.tag === void 0 && ref.branch !== base,
-        files: ZERO.test(ref.remoteSha) ? void 0 : changedFiles(cwd2, `${ref.remoteSha}..${ref.localSha}`),
-        prFiles: changedFiles(cwd2, `${remote}/${base}...${ref.localSha}`)
-      },
-      { repository: originSlug(cwd2), publicRepo: config.publicRepo }
-    );
+    const scenario = pushScenario(cwd2, remote, base, {
+      branch: ref.branch,
+      tag: ref.tag,
+      from: ZERO.test(ref.remoteSha) ? void 0 : ref.remoteSha,
+      to: ref.localSha
+    });
+    const jobs = jobsForPush(repo, scenario, { repository: originSlug(cwd2), publicRepo: config.publicRepo });
     return { ...entry, usd: expectedCost(jobs, cost), jobs: jobs.length };
   });
   return ledger2.locked(() => {
@@ -8923,6 +8936,7 @@ var HELP = `${bold("pushfuse")}: a fuse for your CI bill
   ${bold("stop")}     Cancel every run that is queued or running now.
 
 Options
+  --here              scan: use the current branch and committed changes since origin
   --branch <name>     scan: pretend to push this branch (default: a feature branch with an open PR)
   --pushes <n>        scan: pushes a day for the agent estimate (default 50)
   --gap <minutes>     scan: time between two pushes (default 5)
@@ -8949,6 +8963,7 @@ function parse3() {
     return parseArgs({
       allowPositionals: true,
       options: {
+        here: { type: "boolean" },
         branch: { type: "string" },
         pushes: { type: "string" },
         gap: { type: "string" },
@@ -8984,7 +8999,19 @@ var needGit = () => {
 var ledger = () => new Ledger(stateDir(cwd));
 var count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 var print = (s = "") => console.log(s);
+function currentPush() {
+  needGit();
+  const branch = tryGit(cwd, "branch", "--show-current");
+  if (!branch) throw new UserError("scan --here needs a branch. Switch to a branch to leave detached HEAD.");
+  const to = tryGit(cwd, "rev-parse", "--verify", "HEAD");
+  if (!to) throw new UserError("scan --here needs a commit on the current branch");
+  return pushScenario(cwd, "origin", defaultBranch(cwd), { branch, from: `refs/remotes/origin/${branch}`, to });
+}
 async function runScan(name2, next = true) {
+  if (opt.here && (name2 !== void 0 || opt.repo !== void 0 || opt.branch !== void 0)) {
+    throw new UserError("scan --here uses the current branch. Omit the repository name, --repo and --branch.");
+  }
+  const here = opt.here ? currentPush() : void 0;
   let remote;
   if (name2 !== void 0) {
     const slug = readSlug(name2);
@@ -8993,37 +9020,56 @@ async function runScan(name2, next = true) {
   }
   const root = repoRoot(cwd);
   const repo = remote?.repo ?? loadRepo(root);
-  if (repo.workflows.length === 0 && repo.errors.length === 0) {
+  if (!here && repo.workflows.length === 0 && repo.errors.length === 0) {
     print(`No workflows ${remote ? `run in ${remote.slug}` : "found in .github/workflows"}, so pushes ${remote ? "there" : "here"} cost nothing.`);
     return;
   }
   const config = remote ? DEFAULTS : loadConfig(root);
   const publicRepo = opt.public ?? remote?.publicRepo ?? config.publicRepo;
   const asPrivate = remote?.publicRepo && !opt.public;
-  const base = remote?.defaultBranch ?? defaultBranch(cwd);
-  const branch = opt.branch ?? "feature/example";
+  const base = here?.defaultBranch ?? remote?.defaultBranch ?? defaultBranch(cwd);
+  const branch = here?.branch ?? opt.branch ?? "feature/example";
+  const repository = remote?.slug ?? originSlug(cwd);
   const durations = !remote && inGit() ? ledger().durations() : {};
   const result = scan(repo, {
-    scenario: { branch, defaultBranch: base, pullRequest: branch !== base },
+    scenario: here ?? { branch, defaultBranch: base, pullRequest: branch !== base },
     pushes: number("pushes", 50),
     gap: number("gap", 5),
     publicRepo,
     asPrivate,
     assumeMinutes: config.assumeMinutes,
     durations,
-    repository: remote?.slug ?? originSlug(cwd)
+    repository
   });
+  let excludedWorkflows = 0;
+  if (here) {
+    const unfiltered = jobsForPush(repo, { branch, defaultBranch: base, pullRequest: here.pullRequest }, { repository, publicRepo });
+    const excluded = new Set(unfiltered.map((job) => job.startedBy));
+    for (const job of result.jobs) excluded.delete(job.startedBy);
+    excludedWorkflows = excluded.size;
+  }
   const max = opt["max-usd"] === void 0 ? Infinity : number("max-usd", 0);
   if (result.perPush.worst > max) process.exitCode = 1;
   if (opt.json) {
-    print(JSON.stringify({ ...remote && { repository: remote.slug, disabled: remote.disabled }, ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
+    print(JSON.stringify({
+      ...remote && { repository: remote.slug, disabled: remote.disabled },
+      ...here && { scenario: { ...here, files: here.files ?? null, prFiles: here.prFiles ?? null }, excludedWorkflows },
+      ...result,
+      errors: repo.errors,
+      pricesCheckedOn: PRICES_CHECKED_ON
+    }, null, 2));
     return;
   }
   const { jobs, perPush, agentDay } = result;
-  const target = branch === base ? `to ${base}` : "to a branch with an open pull request";
+  const target = branch === base ? `to ${base}` : `to ${here ? branch : "a branch"} with an open pull request`;
   const { text, notes } = countJobs(jobs);
   print();
   print(bold(`${remote ? `${remote.slug}: one` : "One"} push ${target} starts ${text}.`));
+  if (here) {
+    print(dim(`Path filters leave out ${count(excludedWorkflows, "workflow")} for this push.`));
+    if (!here.files) notes.push("Push files unknown. Counting all push paths.");
+    if (here.pullRequest && !here.prFiles) notes.push("Pull request files unknown. Counting all pull request paths.");
+  }
   if (remote?.disabled.length) notes.push(`${count(remote.disabled.length, "workflow")} switched off on GitHub, so not counted.`);
   for (const note of notes) print(dim(note));
   print();
@@ -9285,6 +9331,7 @@ var name = positionals[0] ?? (opt.help || opt.version ? "" : "scan");
 try {
   if (opt.version) print("1.1.0");
   else if (opt.help || name === "help") print(HELP);
+  else if (opt.here && name !== "scan") throw new UserError("--here is only for scan");
   else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);
   else await commands[name]();
 } catch (e) {

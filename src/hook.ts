@@ -2,7 +2,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathS
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { type Config, loadConfig } from './config.ts';
 import { expectedCost } from './estimate.ts';
-import { defaultBranch, git, originSlug, repoRoot, stateDir, tryGit } from './git.ts';
+import { defaultBranch, git, originSlug, pushScenario, repoRoot, stateDir, tryGit } from './git.ts';
 import { Ledger, type PushEntry, TAGS, withinHour } from './ledger.ts';
 import { overLimit, usd } from './limits.ts';
 import { loadRepo } from './repo.ts';
@@ -105,13 +105,6 @@ export function parseRefs(stdin: string): PushedRef[] {
   return refs.filter((r) => r.tag !== undefined).length > MAX_TAGS ? refs.filter((r) => r.tag === undefined) : refs;
 }
 
-/** GitHub only looks at the first 300 files, so past that treat every path filter as matching. */
-function changedFiles(cwd: string, range: string): string[] | undefined {
-  const out = tryGit(cwd, 'diff', '--name-only', range);
-  const files = out?.split('\n').filter(Boolean);
-  return files && files.length <= 300 ? files : undefined;
-}
-
 export interface Verdict {
   allowed: boolean;
   message: string;
@@ -141,18 +134,13 @@ export async function checkPush({ cwd, remote, stdin, env, now = Date.now() }: P
   const planned: PushEntry[] = refs.map((ref) => {
     const entry = { type: 'push' as const, at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? 'person' };
     if (SKIP_CI.test(tryGit(cwd, 'log', '-1', '--format=%B', ref.localSha) ?? '')) return { ...entry, usd: 0, jobs: 0 };
-    const jobs = jobsForPush(
-      repo,
-      {
-        branch: ref.branch ?? base,
-        tag: ref.tag,
-        defaultBranch: base,
-        pullRequest: ref.tag === undefined && ref.branch !== base,
-        files: ZERO.test(ref.remoteSha) ? undefined : changedFiles(cwd, `${ref.remoteSha}..${ref.localSha}`),
-        prFiles: changedFiles(cwd, `${remote}/${base}...${ref.localSha}`),
-      },
-      { repository: originSlug(cwd), publicRepo: config.publicRepo },
-    );
+    const scenario = pushScenario(cwd, remote, base, {
+      branch: ref.branch,
+      tag: ref.tag,
+      from: ZERO.test(ref.remoteSha) ? undefined : ref.remoteSha,
+      to: ref.localSha,
+    });
+    const jobs = jobsForPush(repo, scenario, { repository: originSlug(cwd), publicRepo: config.publicRepo });
     return { ...entry, usd: expectedCost(jobs, cost), jobs: jobs.length };
   });
 

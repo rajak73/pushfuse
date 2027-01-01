@@ -8,7 +8,7 @@ import { CONFIG_FILE, DEFAULTS, loadConfig } from './config.ts';
 import { isMeasured } from './estimate.ts';
 import type { FileFix } from './edit.ts';
 import { fixRepo } from './fix.ts';
-import { defaultBranch, originSlug, parseSlug, repoRoot, stateDir, tryGit } from './git.ts';
+import { defaultBranch, originSlug, parseSlug, pushScenario, repoRoot, stateDir, tryGit } from './git.ts';
 import { GitHub, findToken, learnDurations } from './github.ts';
 import { guardRepo } from './guard.ts';
 import { arm, checkPush, detectAgent, disarm } from './hook.ts';
@@ -20,7 +20,7 @@ import { loadRepo } from './repo.ts';
 import { type Line, buildReport, fetchHistory } from './report.ts';
 import { type Finding, countJobs, scan } from './scan.ts';
 import { SELF, bold, clip, dim, green, red, table, yellow } from './ui.ts';
-import { type Repo, parseWorkflow } from './workflow.ts';
+import { type Repo, jobsForPush, parseWorkflow } from './workflow.ts';
 
 const HELP = `${bold('pushfuse')}: a fuse for your CI bill
 
@@ -37,6 +37,7 @@ const HELP = `${bold('pushfuse')}: a fuse for your CI bill
   ${bold('stop')}     Cancel every run that is queued or running now.
 
 Options
+  --here              scan: use the current branch and committed changes since origin
   --branch <name>     scan: pretend to push this branch (default: a feature branch with an open PR)
   --pushes <n>        scan: pushes a day for the agent estimate (default 50)
   --gap <minutes>     scan: time between two pushes (default 5)
@@ -64,6 +65,7 @@ function parse() {
     return parseArgs({
       allowPositionals: true,
       options: {
+        here: { type: 'boolean' },
         branch: { type: 'string' },
         pushes: { type: 'string' },
         gap: { type: 'string' },
@@ -102,8 +104,21 @@ const ledger = (): Ledger => new Ledger(stateDir(cwd));
 const count = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
 const print = (s = ''): void => console.log(s);
 
+function currentPush() {
+  needGit();
+  const branch = tryGit(cwd, 'branch', '--show-current');
+  if (!branch) throw new UserError('scan --here needs a branch. Switch to a branch to leave detached HEAD.');
+  const to = tryGit(cwd, 'rev-parse', '--verify', 'HEAD');
+  if (!to) throw new UserError('scan --here needs a commit on the current branch');
+  return pushScenario(cwd, 'origin', defaultBranch(cwd), { branch, from: `refs/remotes/origin/${branch}`, to });
+}
+
 /** Look at this clone, or at a repository on GitHub when one is named. */
 async function runScan(name?: string, next = true): Promise<void> {
+  if (opt.here && (name !== undefined || opt.repo !== undefined || opt.branch !== undefined)) {
+    throw new UserError('scan --here uses the current branch. Omit the repository name, --repo and --branch.');
+  }
+  const here = opt.here ? currentPush() : undefined;
   let remote: RemoteRepo | undefined;
   if (name !== undefined) {
     const slug = readSlug(name);
@@ -112,7 +127,7 @@ async function runScan(name?: string, next = true): Promise<void> {
   }
   const root = repoRoot(cwd);
   const repo = remote?.repo ?? loadRepo(root);
-  if (repo.workflows.length === 0 && repo.errors.length === 0) {
+  if (!here && repo.workflows.length === 0 && repo.errors.length === 0) {
     print(`No workflows ${remote ? `run in ${remote.slug}` : 'found in .github/workflows'}, so pushes ${remote ? 'there' : 'here'} cost nothing.`);
     return;
   }
@@ -120,32 +135,49 @@ async function runScan(name?: string, next = true): Promise<void> {
   const publicRepo = opt.public ?? remote?.publicRepo ?? config.publicRepo;
   // Public repositories are not billed, so show what the same jobs would cost in a private one.
   const asPrivate = remote?.publicRepo && !opt.public;
-  const base = remote?.defaultBranch ?? defaultBranch(cwd);
-  const branch = opt.branch ?? 'feature/example';
+  const base = here?.defaultBranch ?? remote?.defaultBranch ?? defaultBranch(cwd);
+  const branch = here?.branch ?? opt.branch ?? 'feature/example';
+  const repository = remote?.slug ?? originSlug(cwd);
   const durations = !remote && inGit() ? ledger().durations() : {};
   const result = scan(repo, {
-    scenario: { branch, defaultBranch: base, pullRequest: branch !== base },
+    scenario: here ?? { branch, defaultBranch: base, pullRequest: branch !== base },
     pushes: number('pushes', 50),
     gap: number('gap', 5),
     publicRepo,
     asPrivate,
     assumeMinutes: config.assumeMinutes,
     durations,
-    repository: remote?.slug ?? originSlug(cwd),
+    repository,
   });
+  let excludedWorkflows = 0;
+  if (here) {
+    const unfiltered = jobsForPush(repo, { branch, defaultBranch: base, pullRequest: here.pullRequest }, { repository, publicRepo });
+    const excluded = new Set(unfiltered.map((job) => job.startedBy));
+    for (const job of result.jobs) excluded.delete(job.startedBy);
+    excludedWorkflows = excluded.size;
+  }
   const max = opt['max-usd'] === undefined ? Infinity : number('max-usd', 0);
   if (result.perPush.worst > max) process.exitCode = 1;
 
   if (opt.json) {
-    print(JSON.stringify({ ...(remote && { repository: remote.slug, disabled: remote.disabled }), ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON }, null, 2));
+    print(JSON.stringify({
+      ...(remote && { repository: remote.slug, disabled: remote.disabled }),
+      ...(here && { scenario: { ...here, files: here.files ?? null, prFiles: here.prFiles ?? null }, excludedWorkflows }),
+      ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON,
+    }, null, 2));
     return;
   }
 
   const { jobs, perPush, agentDay } = result;
-  const target = branch === base ? `to ${base}` : 'to a branch with an open pull request';
+  const target = branch === base ? `to ${base}` : `to ${here ? branch : 'a branch'} with an open pull request`;
   const { text, notes } = countJobs(jobs);
   print();
   print(bold(`${remote ? `${remote.slug}: one` : 'One'} push ${target} starts ${text}.`));
+  if (here) {
+    print(dim(`Path filters leave out ${count(excludedWorkflows, 'workflow')} for this push.`));
+    if (!here.files) notes.push('Push files unknown. Counting all push paths.');
+    if (here.pullRequest && !here.prFiles) notes.push('Pull request files unknown. Counting all pull request paths.');
+  }
   if (remote?.disabled.length) notes.push(`${count(remote.disabled.length, 'workflow')} switched off on GitHub, so not counted.`);
   for (const note of notes) print(dim(note));
   print();
@@ -424,6 +456,7 @@ const name = positionals[0] ?? (opt.help || opt.version ? '' : 'scan');
 try {
   if (opt.version) print(__VERSION__);
   else if (opt.help || name === 'help') print(HELP);
+  else if (opt.here && name !== 'scan') throw new UserError('--here is only for scan');
   else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);
   else await commands[name]!();
 } catch (e) {

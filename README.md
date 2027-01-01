@@ -29,10 +29,15 @@ To take it one step at a time instead:
 
 ```sh
 npx github:rajak73/pushfuse scan    # what one push can cost, and why
+npx github:rajak73/pushfuse scan --here  # use this branch and its committed changes
 npx github:rajak73/pushfuse fix     # show the missing time limits and cancel rules
 npx github:rajak73/pushfuse arm     # stop runaway pushes from this clone
 npx github:rajak73/pushfuse guard   # show how to stop them on GitHub too
 ```
+
+`scan --here` uses the local copy of `origin/<branch>` to find the files in this push. On a feature branch it also assumes an open pull request and compares all its commits with the merge base of `origin/<default-branch>`. It never fetches. Uncommitted changes stay out of both file lists.
+
+For a new branch the push files are unknown, so every push path filter counts as a match. The pull request can still have a known file list. The same fallback applies separately to each comparison if its history is missing or it changes more than 300 files. Use `scan --here --json` to see `scenario.files` and `scenario.prFiles` (`null` when unknown or inapplicable), plus the number of workflows excluded by path filters in `excludedWorkflows`.
 
 To look at a repository without cloning it, name it: `npx github:rajak73/pushfuse scan vuejs/core`. This reads the files from GitHub. A public repository needs no token. A private one uses `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login.
 

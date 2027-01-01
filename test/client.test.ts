@@ -66,3 +66,28 @@ test('the rate limit left is never raised by a missing header, and its reset is 
   assert.equal(gh.rateLimitRemaining, 299);
   assert.equal(gh.rateLimitReset, 1_800_000_000_000);
 });
+
+test('the repository names the account that pays for it', async (t) => {
+  const answers = [{ private: false, owner: { login: 'Acme', type: 'Organization' } }, { private: true, owner: { login: 'me', type: 'User' } }, { private: true }];
+  const { url } = await fakeGitHub(t, () => ({ body: answers.shift() }));
+  const gh = new GitHub('me/app', 't', url);
+  assert.deepEqual(await gh.repository(), { publicRepo: true, owner: { login: 'Acme', organization: true } });
+  assert.deepEqual(await gh.repository(), { publicRepo: false, owner: { login: 'me', organization: false } });
+  assert.deepEqual(await gh.repository(), { publicRepo: false, owner: { login: 'me', organization: false } });
+});
+
+test('a refused billing report keeps the scopes GitHub accepts, and does not blame the repository', async (t) => {
+  const asked: string[] = [];
+  const { url } = await fakeGitHub(t, (u) => {
+    asked.push(`${u.pathname}${u.search}`);
+    return { status: 404, headers: { 'x-accepted-oauth-scopes': 'user' }, body: { message: 'Not Found' } };
+  });
+  const gh = new GitHub('me/app', 't', url);
+  const error = await gh.billingUsage({ login: 'me', organization: false }, 2026, 12).then(() => assert.fail('no error'), (e: unknown) => e);
+  assert.ok(error instanceof GitHubError);
+  assert.equal(error.kind, 'not-found');
+  assert.equal(error.scopes, 'user');
+  assert.equal(error.message, 'GitHub answered 404 for users/me/settings/billing/usage.');
+  await gh.billingUsage({ login: 'acme', organization: true }, 2027, 1).catch(() => undefined);
+  assert.deepEqual(asked, ['/users/me/settings/billing/usage?year=2026&month=12', '/organizations/acme/settings/billing/usage?year=2027&month=1']);
+});

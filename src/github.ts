@@ -36,6 +36,12 @@ export interface RunList {
   truncated: boolean;
 }
 
+/** The user or organization that owns a repository and pays for its minutes. */
+export interface Account {
+  login: string;
+  organization: boolean;
+}
+
 export interface IssueEvent {
   event: string;
   created_at: string;
@@ -58,11 +64,14 @@ export class GitHubError extends Error {
   readonly kind: FailureKind;
   /** When GitHub said to try again, in milliseconds since 1970. */
   readonly retryAt: number | undefined;
-  constructor(status: number, message: string, kind: FailureKind = kindOf(status), retryAt?: number) {
+  /** The token scopes GitHub says it accepts for this request, when it refused one. */
+  readonly scopes: string | undefined;
+  constructor(status: number, message: string, more: { kind?: FailureKind; retryAt?: number; scopes?: string } = {}) {
     super(message);
     this.status = status;
-    this.kind = kind;
-    this.retryAt = retryAt;
+    this.kind = more.kind ?? kindOf(status);
+    this.retryAt = more.retryAt;
+    this.scopes = more.scopes;
   }
 }
 
@@ -131,13 +140,15 @@ export class GitHub {
   /**
    * One request, tried a second time after a server error, a dropped connection or a short secondary rate limit.
    * Anything else that is not a success throws a GitHubError that says what kind of failure it was.
+   * `path` is below this repository, or below the API root when `root` is set.
    */
-  private async request(path: string, init: { method?: string; raw?: boolean } = {}): Promise<Response> {
-    const where = `${this.slug}${path.split('?')[0]}`;
+  private async request(path: string, init: { method?: string; raw?: boolean; root?: boolean } = {}): Promise<Response> {
+    const route = init.root ? path : `/repos/${this.slug}${path}`;
+    const where = (init.root ? path.slice(1) : `${this.slug}${path}`).replace(/\?.*/, '');
     for (let attempt = 1; ; attempt++) {
       let res: Response;
       try {
-        res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
+        res = await fetch(`${this.base}${route}`, {
           method: init.method ?? 'GET',
           headers: {
             accept: init.raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
@@ -153,11 +164,11 @@ export class GitHub {
           continue;
         }
         const why = (e as Error).name === 'TimeoutError' ? `no answer in ${TIMEOUT / 1000} seconds` : (e as Error).message;
-        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, 'unavailable');
+        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, { kind: 'unavailable' });
       }
       this.track(res.headers);
       if (res.ok) return res;
-      const { error, retryIn } = await this.failure(res, where);
+      const { error, retryIn } = await this.failure(res, where, !init.root);
       if (attempt === 1 && retryIn !== undefined) {
         await sleep(retryIn);
         continue;
@@ -174,7 +185,7 @@ export class GitHub {
   }
 
   /** Tell a used-up rate limit from a missing permission. GitHub answers 403 or 429 for both. */
-  private async failure(res: Response, where: string): Promise<{ error: GitHubError; retryIn?: number }> {
+  private async failure(res: Response, where: string, inRepo: boolean): Promise<{ error: GitHubError; retryIn?: number }> {
     const { status } = res;
     let message = '';
     if (status === 403 || status === 429) message = await messageOf(res);
@@ -189,23 +200,41 @@ export class GitHub {
       const retryAt = retryAfter !== undefined ? now + retryAfter * 1000 : primary ? this.reset : now + SECONDARY_WAIT;
       const until = retryAt === undefined ? '' : ` until ${clock(retryAt)}`;
       const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
-      const error = new GitHubError(status, `${prefix}: ${what}`, 'rate-limited', retryAt);
+      const error = new GitHubError(status, `${prefix}: ${what}`, { kind: 'rate-limited', retryAt });
       const wait = secondary && retryAfter !== undefined ? retryAfter * 1000 : undefined;
       return { error, retryIn: wait !== undefined && wait <= MAX_RETRY_WAIT ? wait : undefined };
     }
-    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`) };
+    const scopes = res.headers.get('x-accepted-oauth-scopes')?.trim() || undefined;
+    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`, { scopes }) };
     if (status === 403 || status === 404) {
       const said = message ? `: ${message.replace(/\.?$/, '.')}` : '.';
-      return { error: new GitHubError(status, `${prefix}${said} Check that the token can read this repository.`) };
+      const hint = inRepo ? ' Check that the token can read this repository.' : '';
+      return { error: new GitHubError(status, `${prefix}${said}${hint}`, { scopes }) };
     }
     return { error: new GitHubError(status, prefix), retryIn: status >= 500 ? RETRY_DELAY : undefined };
   }
-  private async json<T>(path: string): Promise<T> {
-    return (await this.request(path)).json() as Promise<T>;
+  private async json<T>(path: string, root = false): Promise<T> {
+    return (await this.request(path, { root })).json() as Promise<T>;
+  }
+
+  /** Who owns the repository, which is the account GitHub bills, and whether it is public. */
+  async repository(): Promise<{ publicRepo: boolean; owner: Account }> {
+    const repo = await this.json<{ private: boolean; owner?: { login?: string; type?: string } }>('');
+    const login = repo.owner?.login ?? this.slug.split('/')[0]!;
+    return { publicRepo: !repo.private, owner: { login, organization: repo.owner?.type === 'Organization' } };
   }
 
   async isPublic(): Promise<boolean> {
-    return !(await this.json<{ private: boolean }>('')).private;
+    return (await this.repository()).publicRepo;
+  }
+
+  /**
+   * GitHub's billing usage report for one month of an account: a row for each day, product, SKU and repository.
+   * Only an owner or billing manager may read it, with a classic token. The rows are returned as GitHub sent them.
+   */
+  async billingUsage(account: Account, year: number, month: number): Promise<unknown> {
+    const kind = account.organization ? 'organizations' : 'users';
+    return this.json(`/${kind}/${encodeURIComponent(account.login)}/settings/billing/usage?year=${year}&month=${month}`, true);
   }
 
   /** Newest first. GitHub returns at most 1,000 runs for one search. */

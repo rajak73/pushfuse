@@ -180,7 +180,7 @@ test('report says its dollars are measured, and from which price list', async (t
   const text = await cli(['report', '--repo', 'me/app'], dir, env);
   assert.match(text.out, /12 minutes, \$0\.07 measured\n/);
   assert.match(text.out, /Dollars are measured: how long the jobs GitHub ran took, at GitHub's list prices of \d{4}-\d\d-\d\d/);
-  assert.match(text.out, /before the usage your plan includes\. GitHub's invoice has the final word\.\n/);
+  assert.match(text.out, /GitHub's invoice has the final word: "pushfuse reconcile" compares the two\./);
   const json = JSON.parse((await cli(['report', '--repo', 'me/app', '--json'], dir, env)).out);
   assert.deepEqual(json.cost, { source: 'measured', prices: PRICE_LIST.version });
 });

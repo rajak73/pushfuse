@@ -258,28 +258,40 @@ export const needsOf = (job: Dict): string[] => (Array.isArray(job.needs) ? job.
 export const runsAfterFailure = (job: Dict): boolean => /(always|cancelled|failure)\s*\(/i.test(String(job.if ?? ''));
 
 type State = 'runs' | 'maybe' | 'skipped';
+interface JobState {
+  state: State;
+  /** The least sure state of any job above it. */
+  above: State;
+  ctx: Context;
+}
+const worse = (a: State, b: State): State => (a === 'skipped' || b === 'skipped' ? 'skipped' : a === 'maybe' || b === 'maybe' ? 'maybe' : 'runs');
 
-/** Work out which jobs run. A job waits for the jobs it needs, and is skipped when they are, unless it says otherwise. */
-function jobStates(wf: Workflow, ctx: Context): Map<string, { state: State; ctx: Context }> {
-  const out = new Map<string, { state: State; ctx: Context }>();
-  const visit = (id: string): State => {
+/**
+ * Work out which jobs run. GitHub skips a job when any job above it was skipped, not only the
+ * jobs it names, unless a status function in its own if: says otherwise.
+ */
+function jobStates(wf: Workflow, ctx: Context): Map<string, JobState> {
+  const out = new Map<string, JobState>();
+  const visit = (id: string): JobState => {
     const done = out.get(id);
-    if (done) return done.state;
+    if (done) return done;
     const job = wf.jobs[id];
-    if (!job) return 'runs';
-    out.set(id, { state: 'runs', ctx }); // Two jobs that need each other must not loop forever.
+    if (!job) return { state: 'runs', above: 'runs', ctx };
+    out.set(id, { state: 'runs', above: 'runs', ctx }); // Two jobs that need each other must not loop forever.
     const own: Context = { ...ctx };
-    const needs = needsOf(job).map((n) => {
-      const state = visit(n);
-      if (state !== 'maybe') own[`needs.${n.toLowerCase()}.result`] = state === 'skipped' ? 'skipped' : 'success';
-      return state;
-    });
+    let above: State = 'runs';
+    for (const n of needsOf(job)) {
+      const need = visit(n);
+      if (need.state !== 'maybe') own[`needs.${n.toLowerCase()}.result`] = need.state === 'skipped' ? 'skipped' : 'success';
+      above = worse(above, worse(need.state, need.above));
+    }
     const waits = !runsAfterFailure(job);
     const met = condition(job.if, own);
     const state: State =
-      met === false || (waits && needs.includes('skipped')) ? 'skipped' : met === UNKNOWN || (waits && needs.includes('maybe')) ? 'maybe' : 'runs';
-    out.set(id, { state, ctx: own });
-    return state;
+      met === false || (waits && above === 'skipped') ? 'skipped' : met === UNKNOWN || (waits && above === 'maybe') ? 'maybe' : 'runs';
+    const result = { state, above, ctx: own };
+    out.set(id, result);
+    return result;
   };
   for (const id of Object.keys(wf.jobs)) visit(id);
   return out;

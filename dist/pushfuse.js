@@ -7970,25 +7970,28 @@ function calledPath(from, uses) {
 }
 var needsOf = (job) => (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String);
 var runsAfterFailure = (job) => /(always|cancelled|failure)\s*\(/i.test(String(job.if ?? ""));
+var worse = (a, b) => a === "skipped" || b === "skipped" ? "skipped" : a === "maybe" || b === "maybe" ? "maybe" : "runs";
 function jobStates(wf, ctx) {
   const out = /* @__PURE__ */ new Map();
   const visit = (id) => {
     const done = out.get(id);
-    if (done) return done.state;
+    if (done) return done;
     const job = wf.jobs[id];
-    if (!job) return "runs";
-    out.set(id, { state: "runs", ctx });
+    if (!job) return { state: "runs", above: "runs", ctx };
+    out.set(id, { state: "runs", above: "runs", ctx });
     const own = { ...ctx };
-    const needs = needsOf(job).map((n) => {
-      const state2 = visit(n);
-      if (state2 !== "maybe") own[`needs.${n.toLowerCase()}.result`] = state2 === "skipped" ? "skipped" : "success";
-      return state2;
-    });
+    let above = "runs";
+    for (const n of needsOf(job)) {
+      const need = visit(n);
+      if (need.state !== "maybe") own[`needs.${n.toLowerCase()}.result`] = need.state === "skipped" ? "skipped" : "success";
+      above = worse(above, worse(need.state, need.above));
+    }
     const waits = !runsAfterFailure(job);
     const met = condition(job.if, own);
-    const state = met === false || waits && needs.includes("skipped") ? "skipped" : met === UNKNOWN || waits && needs.includes("maybe") ? "maybe" : "runs";
-    out.set(id, { state, ctx: own });
-    return state;
+    const state = met === false || waits && above === "skipped" ? "skipped" : met === UNKNOWN || waits && above === "maybe" ? "maybe" : "runs";
+    const result = { state, above, ctx: own };
+    out.set(id, result);
+    return result;
   };
   for (const id of Object.keys(wf.jobs)) visit(id);
   return out;

@@ -10,6 +10,8 @@ const pr = { branch: 'feature/x', defaultBranch: 'main', pullRequest: true };
 const jobs = (...texts: string[]) => jobsForPush({ workflows: texts.map((t, i) => wf(t, `w${i}.yml`)), errors: [] }, pr, { repository: 'me/app' });
 const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
 
+const pick = ({ usdPerMinute, guessed, standard, selfHosted }: ReturnType<typeof priceRunner>) => ({ usdPerMinute, guessed, standard, selfHosted });
+
 test('prices runners from their labels', () => {
   const usd = (...l: string[]) => priceRunner(l).usdPerMinute;
   assert.equal(usd('ubuntu-latest'), 0.006);
@@ -22,7 +24,9 @@ test('prices runners from their labels', () => {
   assert.equal(usd('ubuntu-latest-16-cores'), 0.042);
   assert.equal(usd('self-hosted', 'linux'), 0);
   assert.equal(usd('depot-ubuntu-24.04-8'), 0);
-  assert.ok(priceRunner(['our-big-box']).guessed);
+  // A name GitHub does not price is not a standard runner, so it is never free in a public repository.
+  assert.deepEqual(pick(priceRunner(['our-big-box'])), { usdPerMinute: 0.006, guessed: true, standard: false, selfHosted: false });
+  assert.deepEqual(pick(priceRunner(['windows', 'our-big-box'])), { usdPerMinute: 0.01, guessed: true, standard: false, selfHosted: false });
 });
 
 test('prices GPU labels as billable larger runners', () => {

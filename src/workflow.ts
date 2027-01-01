@@ -251,6 +251,12 @@ export function calledPath(from: string, uses: string): string {
   return `${owner}${local}${ref}`;
 }
 
+/** The ids a job lists in `needs:`. */
+export const needsOf = (job: Dict): string[] => (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String);
+
+/** A status function in `if:` lets a job run after a job it needs failed or was skipped. GitHub reads them in any case, and with spaces before the bracket. */
+export const runsAfterFailure = (job: Dict): boolean => /(always|cancelled|failure)\s*\(/i.test(String(job.if ?? ''));
+
 type State = 'runs' | 'maybe' | 'skipped';
 
 /** Work out which jobs run. A job waits for the jobs it needs, and is skipped when they are, unless it says otherwise. */
@@ -263,12 +269,12 @@ function jobStates(wf: Workflow, ctx: Context): Map<string, { state: State; ctx:
     if (!job) return 'runs';
     out.set(id, { state: 'runs', ctx }); // Two jobs that need each other must not loop forever.
     const own: Context = { ...ctx };
-    const needs = (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String).map((n) => {
+    const needs = needsOf(job).map((n) => {
       const state = visit(n);
       if (state !== 'maybe') own[`needs.${n.toLowerCase()}.result`] = state === 'skipped' ? 'skipped' : 'success';
       return state;
     });
-    const waits = !/always\(|cancelled\(|failure\(/i.test(String(job.if ?? ''));
+    const waits = !runsAfterFailure(job);
     const met = condition(job.if, own);
     const state: State =
       met === false || (waits && needs.includes('skipped')) ? 'skipped' : met === UNKNOWN || (waits && needs.includes('maybe')) ? 'maybe' : 'runs';

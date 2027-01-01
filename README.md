@@ -129,6 +129,8 @@ jobs:
     # ...
 ```
 
+Jobs that already need another job are left as they are: GitHub skips a job when any job above it failed, so the fuse stops them too. A job whose `if:` calls `always()`, `failure()` or `cancelled()` runs anyway, and `guard` names it.
+
 Two things to know:
 
 - **Make `fuse` a required check.** GitHub skips the jobs behind a failed one, and [a skipped job may not block merging](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).

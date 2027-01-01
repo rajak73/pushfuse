@@ -7968,6 +7968,8 @@ function calledPath(from, uses) {
   const [, owner = "", ref = ""] = /^([^@]+?\/)\.github\/workflows\/[^@]+(@.+)$/.exec(from) ?? [];
   return `${owner}${local}${ref}`;
 }
+var needsOf = (job) => (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String);
+var runsAfterFailure = (job) => /(always|cancelled|failure)\s*\(/i.test(String(job.if ?? ""));
 function jobStates(wf, ctx) {
   const out = /* @__PURE__ */ new Map();
   const visit = (id) => {
@@ -7977,12 +7979,12 @@ function jobStates(wf, ctx) {
     if (!job) return "runs";
     out.set(id, { state: "runs", ctx });
     const own = { ...ctx };
-    const needs = (Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []).map(String).map((n) => {
+    const needs = needsOf(job).map((n) => {
       const state2 = visit(n);
       if (state2 !== "maybe") own[`needs.${n.toLowerCase()}.result`] = state2 === "skipped" ? "skipped" : "success";
       return state2;
     });
-    const waits = !/always\(|cancelled\(|failure\(/i.test(String(job.if ?? ""));
+    const waits = !runsAfterFailure(job);
     const met = condition(job.if, own);
     const state = met === false || waits && needs.includes("skipped") ? "skipped" : met === UNKNOWN || waits && needs.includes("maybe") ? "maybe" : "runs";
     out.set(id, { state, ctx: own });
@@ -8110,7 +8112,7 @@ function applyEdits(wf, edits, undo) {
   const out = wf.text.split("\n");
   if (crlf && out.at(-1) !== "" && edits.some((e) => e.line > out.length)) out[out.length - 1] += "\r";
   for (const e of [...edits].sort((a, b) => b.line - a.line)) {
-    out.splice(e.line - 1, 0, ...e.added.map((l) => crlf ? `${l}\r` : l));
+    out.splice(e.line - 1, e.removed?.length ?? 0, ...e.added.map((l) => crlf ? `${l}\r` : l));
   }
   const text = out.join("\n");
   const unsafe = () => new UnsafeEditError(`could not edit ${wf.path} safely, so it was left alone`);
@@ -8401,6 +8403,18 @@ var JOB = "fuse";
 var usesPushfuse = (wf) => Object.values(wf.jobs).some(
   (j) => Array.isArray(j.steps) && j.steps.some((s) => String(s?.uses ?? "").startsWith(`${ACTION}@`))
 );
+var EMPTY_NEEDS = /^(\s*needs\s*:\s*)\[\s*\]/;
+function waitForFuse(layout, map, job) {
+  if (!map) return "is written on one line";
+  if (job.needs === void 0) {
+    const at2 = layout.keyAt(map, "runs-on") ?? layout.keyAt(map, "uses");
+    return at2 ? { line: at2.line, added: [`${at2.indent}needs: ${JOB}`] } : "is written on one line";
+  }
+  const at = layout.keyAt(map, "needs");
+  const old = at && at.line === at.endLine ? (layout.lines[at.line - 1] ?? "").replace(/\r$/, "") : "";
+  if (!at || !EMPTY_NEEDS.test(old)) return "has an empty needs: that we can not rewrite";
+  return { line: at.line, removed: [old], added: [old.replace(EMPTY_NEEDS, `$1${JOB}`)] };
+}
 function guardWorkflow(wf) {
   const { path, text } = wf;
   const notes = [];
@@ -8420,17 +8434,17 @@ function guardWorkflow(wf) {
   for (const { id, map } of layout.jobs) {
     const job = wf.jobs[id];
     if (!job) continue;
-    if (/(always|cancelled|failure)\s*\(/.test(String(job.if ?? ""))) {
+    if (runsAfterFailure(job)) {
       notes.push(`job "${id}" runs even when an earlier job fails, so a blown fuse does not stop it`);
     }
-    if (job.needs !== void 0) continue;
-    const anchor = map && (layout.keyAt(map, "runs-on") ?? layout.keyAt(map, "uses"));
-    if (!anchor) {
-      notes.push(`job "${id}" is written on one line, so add "needs: ${JOB}" by hand`);
+    if (needsOf(job).length > 0) continue;
+    const edit = waitForFuse(layout, map, job);
+    if (typeof edit === "string") {
+      notes.push(`job "${id}" ${edit}, so add "needs: ${JOB}" by hand`);
       continue;
     }
     waiting.add(id);
-    edits.push({ line: anchor.line, added: [`${anchor.indent}needs: ${JOB}`], why: `job "${id}" waits for the fuse` });
+    edits.push({ ...edit, why: `job "${id}" waits for the fuse` });
   }
   if (edits.length === 0) return none;
   const outer = " ".repeat(layout.jobIndent);
@@ -8450,7 +8464,13 @@ function guardWorkflow(wf) {
     added: [...inner.map((l) => outer + l), ""],
     why: "checks the limits first, for $0.002 a run"
   });
-  const guarded = applyEdits(wf, edits, (id, job) => id === JOB ? void 0 : waiting.has(id) ? without(job, "needs") : job);
+  const undo = (id, job) => {
+    if (id === JOB) return void 0;
+    if (!waiting.has(id) || job.needs !== JOB) return job;
+    const before = wf.jobs[id]?.needs;
+    return before === void 0 ? without(job, "needs") : { ...job, needs: before };
+  };
+  const guarded = applyEdits(wf, edits, undo);
   return { path, text: guarded, edits, notes };
 }
 var guardRepo = (repo) => repo.workflows.map((wf) => editSafely(wf, () => guardWorkflow(wf)));
@@ -9122,6 +9142,7 @@ function printEdits(fixes) {
     print(bold(f.path));
     for (const e of f.edits) {
       print(dim(`  line ${e.line}: ${e.why}`));
+      for (const l of e.removed ?? []) print(red(`  - ${l}`));
       for (const l of e.added.filter(Boolean)) print(green(`  + ${l}`));
     }
     for (const n of f.notes) print(yellow(`  not changed: ${n}`));

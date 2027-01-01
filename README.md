@@ -53,10 +53,11 @@ To look at a repository without cloning it, name it: `npx github:rajak73/pushfus
 | `disarm` | Removes the hook again |
 | `status` | What this clone has pushed in the last 24 hours |
 | `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
-| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing |
+| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing. `--csv` gives a line per job |
+| `reconcile` | The run history next to GitHub's billing report, day by day, so you can see how far the two are apart |
 | `stop` | Lists everything that is queued or running, and cancels it with `--yes`, for when it is already going wrong |
 
-`report` and `stop` need a token. They use `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login.
+`report`, `reconcile` and `stop` need a token. They use `GITHUB_TOKEN`, `GH_TOKEN` or your `gh` login. GitHub shows its billing report only to some tokens: see [Check the dollars against your invoice](#check-the-dollars-against-your-invoice).
 
 Every command exits with 0 when it is done, 1 when something is over a limit or left for you to do (the message says what), and 2 when it could not run. `fix` and `guard` without `--write` exit with 1 while they still have changes to make. So `pushfuse scan --max-usd 5` or `pushfuse guard` can fail a CI job.
 
@@ -67,6 +68,7 @@ A run that never starts costs nothing. The hook works out which workflows this p
 ```text
 pushfuse: push to "fix-login" stopped, because this would be push 11 to the branch in an hour, and the limit is 10.
 This push would start 16 CI jobs, about $1.68.
+Dollars are estimated: the jobs the workflow files start, at GitHub's list prices of 2026-12-30, before the usage your plan includes.
 
 What to do instead:
   1. Keep committing locally. Nothing is lost.
@@ -199,9 +201,62 @@ The action reads this file from your default branch, so a branch can't raise its
 
 Run `pushfuse report` once, and the hook uses your real run times in place of the 5 minutes.
 
+## Where the dollars come from
+
+Every dollar figure says which of three kinds it is. pushfuse puts the kinds side by side, and never adds one to another.
+
+| Kind | Where you see it | Worked out from |
+|---|---|---|
+| Estimated | `scan`, the hook, `status` | The jobs the workflow files would start, at GitHub's list prices |
+| Measured | `report`, the action, `reconcile` | How long the jobs GitHub ran took, in whole minutes as GitHub bills them, at GitHub's list prices |
+| Invoiced | `reconcile` | GitHub's billing usage report |
+
+The list prices are a copy of [GitHub's price list](https://docs.github.com/en/billing/reference/actions-runner-pricing), and their version is the day they were copied, now `2026-12-30`. A version never changes once it is out: new prices get a new version. The `--json` output names the kind and the version, as in `"cost": { "source": "measured", "prices": "2026-12-30" }`, and so does every line of `report --csv`. The hook stores the version with each push it counts, and `status` says when the last 24 hours were counted with an older one.
+
+Estimated and measured dollars are list prices before the minutes your plan includes, so they can be more than you pay.
+
+### A spreadsheet of the report
+
+```sh
+pushfuse report --csv > jobs.csv
+```
+
+This prints a line for each job that GitHub billed, for the same `--days` and `--repo` as the report, and its `minutes` and `usd` columns add up to the report's totals. The columns are `started_at`, `repository`, `workflow`, `workflow_path`, `run_id`, `run_attempt`, `event`, `branch`, `head_repository`, `actor`, `job`, `runner`, `minutes`, `usd`, `outdated_minutes` and `outdated_usd` (what ran after a newer push had replaced the run), `source` and `prices`.
+
+A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front, so that a spreadsheet shows it as text and never runs it as a formula. As in the report, the dollars of a public repository show what a private one would pay.
+
+### Check the dollars against your invoice
+
+`reconcile` reads GitHub's [billing usage report](https://docs.github.com/en/rest/billing/usage) and puts it next to the run history, day by day:
+
+```text
+$ pushfuse reconcile --days 3
+
+acme/api, 2026-12-29 to 2026-12-31, in UTC days
+                     Measured         Invoiced   Charged
+  2026-12-29   120 min  $0.72   120 min  $0.72     $0.00
+  2026-12-30    96 min  $1.58    96 min  $1.58     $1.58
+  2026-12-31    61 min  $0.37    75 min  $0.45     $0.45
+  Total        277 min  $2.67   291 min  $2.75     $2.03
+
+GitHub invoiced $0.08 more than the run history shows. The history has no runs created before 2026-12-28 18:00 UTC or runs deleted since.
+All Actions minutes of acme in these days: $9.40 at list price, $6.10 charged.
+
+Dollars are measured: how long the jobs GitHub ran took, at GitHub's list prices of 2026-12-30, before the usage your plan includes. A job counts on the UTC day it finished.
+Invoiced dollars come from GitHub's billing usage report. "Invoiced" is at list price, "Charged" after the usage your plan includes.
+```
+
+- It covers whole UTC days before today: 7 by default, up to 31 with `--days`. Today is left out, because its usage is still coming in.
+- A job counts on the day it finished. The run history starts 6 hours before the first day, because GitHub stops a job on its own runners after 6 hours: the jobs of a run that started late the day before still count.
+- "Invoiced" is at list price, "Charged" after the minutes your plan includes.
+- GitHub shows the report only to an owner or billing manager of an organization, or to the person whose account it is, and only with a classic token: fine-grained tokens don't work. For a personal account the token needs the `user` scope, which `gh auth refresh -h github.com -s user` adds to your `gh` login. When GitHub refuses, pushfuse says which scope GitHub asked for.
+- Storage and other usage that isn't minutes are shown apart, because job times can't show them.
+- `--json` prints every day and total, with the account's minutes across all its repositories.
+
 ## What it can't do
 
-- **The dollars are estimates.** They come from [GitHub's price list](https://docs.github.com/en/billing/reference/actions-runner-pricing) and leave out your plan's included usage, storage and Copilot. Your invoice has the final word.
+- **Estimated and measured dollars are list prices.** They leave out your plan's included usage, storage and Copilot. Your invoice has the final word, and `reconcile` shows how far the two are apart.
+- **`reconcile` has been checked against GitHub's documentation, not yet against a real report.** GitHub doesn't document how the report names products, SKUs and repositories, so pushfuse matches them loosely and counts each row it can't read. When the numbers look wrong, please open an issue with the field names, not the amounts.
 - **The hook is a guard rail and not a lock.** An agent that wants to get past it can. Use the action too, and set a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) with "Stop usage" on as the last line.
 - **Some things are only known at run time,** such as step outputs and matrices built by a script. Then pushfuse says "up to" or "at least", and why.
 - **Pushes to your default branch** only count towards the limit for the whole repository when the action checks them, so a busy team can merge all day. The hook counts them like any other branch.

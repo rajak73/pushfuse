@@ -5,7 +5,9 @@ import { expectedCost } from './estimate.ts';
 import { defaultBranch, git, originSlug, pushScenario, repoRoot, stateDir, tryGit } from './git.ts';
 import { Ledger, type PushEntry, TAGS, withinHour } from './ledger.ts';
 import { overLimit, usd } from './limits.ts';
+import { PRICE_LIST } from './pricing.ts';
 import { loadRepo } from './repo.ts';
+import { sourceNote } from './sources.ts';
 import { jobsForPush } from './workflow.ts';
 
 const MARK = '# installed by pushfuse';
@@ -132,7 +134,7 @@ export async function checkPush({ cwd, remote, stdin, env, now = Date.now() }: P
   const cost = { publicRepo: config.publicRepo, assumeMinutes: config.assumeMinutes, durations };
 
   const planned: PushEntry[] = refs.map((ref) => {
-    const entry = { type: 'push' as const, at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? 'person' };
+    const entry = { type: 'push' as const, at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? 'person', prices: PRICE_LIST.version };
     if (SKIP_CI.test(tryGit(cwd, 'log', '-1', '--format=%B', ref.localSha) ?? '')) return { ...entry, usd: 0, jobs: 0 };
     const scenario = pushScenario(cwd, remote, base, {
       branch: ref.branch,
@@ -170,7 +172,7 @@ export async function checkPush({ cwd, remote, stdin, env, now = Date.now() }: P
       jobs === 0
         ? 'pushfuse: this push starts no CI jobs.'
         : `pushfuse: this push starts ${jobs} CI job${jobs === 1 ? '' : 's'}, about ${usd(price)}. ` +
-          `Last 24 hours: ${usd(repoUsd)} of ${usd(config.limits.usdPerDay)}.`;
+          `Last 24 hours: ${usd(repoUsd)} of ${usd(config.limits.usdPerDay)}, estimated.`;
     return { allowed: true, message };
   });
 }
@@ -180,6 +182,7 @@ function blownMessage(p: PushEntry, reason: string, agent: string | undefined): 
   return [
     `pushfuse: push to "${p.ref.replace(/^refs\/(heads|tags)\//, '')}" stopped, because ${reason}.`,
     `This push would start ${p.jobs} CI job${p.jobs === 1 ? '' : 's'}, about ${usd(p.usd)}.`,
+    sourceNote('estimated'),
     '',
     'What to do instead:',
     '  1. Keep committing locally. Nothing is lost.',

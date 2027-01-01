@@ -14,11 +14,12 @@ import { guardRepo } from './guard.ts';
 import { arm, checkPush, detectAgent, disarm } from './hook.ts';
 import { Ledger, withinHour } from './ledger.ts';
 import { usd } from './limits.ts';
-import { PRICES_CHECKED_ON } from './pricing.ts';
+import { PRICE_LIST } from './pricing.ts';
 import { type RemoteRepo, fetchRepo, readSlug } from './remote.ts';
 import { loadRepo } from './repo.ts';
 import { type Line, buildReport, fetchHistory } from './report.ts';
 import { type Finding, countJobs, scan } from './scan.ts';
+import { basis, sourceNote } from './sources.ts';
 import { SELF, bold, clip, dim, green, red, table, yellow } from './ui.ts';
 import { type Repo, jobsForPush, parseWorkflow } from './workflow.ts';
 
@@ -163,7 +164,7 @@ async function runScan(name?: string, next = true): Promise<void> {
     print(JSON.stringify({
       ...(remote && { repository: remote.slug, disabled: remote.disabled }),
       ...(here && { scenario: { ...here, files: here.files ?? null, prFiles: here.prFiles ?? null }, excludedWorkflows }),
-      ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON,
+      ...result, errors: repo.errors, cost: basis('estimated'), pricesCheckedOn: PRICE_LIST.version,
     }, null, 2));
     return;
   }
@@ -204,10 +205,11 @@ async function runScan(name?: string, next = true): Promise<void> {
   const where = remote ? 'in a clone, ' : '';
   if (next && result.findings.some((f) => f.fixable)) print(`Next: ${where}${bold(`${SELF} fix`)} shows a repair, and ${bold(`${SELF} arm`)} stops runaway pushes.`);
   else if (next) print(`Next: ${where}${bold(`${SELF} arm`)} stops runaway pushes.`);
-  if (asPrivate) print(dim(`This repository is public, so standard runners are free. The dollars show what a private one would pay (prices checked ${PRICES_CHECKED_ON}).`));
+  if (asPrivate) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
+  print(dim(sourceNote('estimated')));
   if (remote) return;
   if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "${SELF} report" once to use your real run times.`));
-  if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
+  if (!publicRepo) print(dim('The prices are for a private repository. For a public one, add --public.'));
 }
 
 function planFixes(repo: Repo): FileFix[] {
@@ -367,6 +369,9 @@ function runStatus(): void {
   ]);
   print(table(rows));
   print(`\nTotal: ${bold(usd(recent.reduce((s, e) => s + e.usd, 0)))} of ${usd(limits.usdPerDay)}, estimated.`);
+  // A push checked before price lists had versions names none, and counts as older too.
+  const older = recent.filter((e) => e.prices !== PRICE_LIST.version).length;
+  if (older) print(dim(`${older} of these pushes ${older === 1 ? 'was' : 'were'} estimated with an earlier price list.`));
 }
 
 async function runReset(): Promise<void> {
@@ -394,14 +399,14 @@ async function runReport(): Promise<void> {
   const r = buildReport(history, false, now);
   if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history));
   if (opt.json) {
-    print(JSON.stringify({ repository: slug, days, publicRepo, ...r }, null, 2));
+    print(JSON.stringify({ repository: slug, days, publicRepo, cost: basis('measured'), ...r }, null, 2));
     return;
   }
   if (r.runs === 0) {
     print(`No runs in ${slug} in the last ${count(days, 'day')}.`);
     return;
   }
-  print(`\n${bold(slug)}, last ${count(days, 'day')}: ${count(r.runs, 'run')}, ${count(r.total.minutes, 'minute')}, ${bold(usd(r.total.usd))}`);
+  print(`\n${bold(slug)}, last ${count(days, 'day')}: ${count(r.runs, 'run')}, ${count(r.total.minutes, 'minute')}, ${bold(usd(r.total.usd))} measured`);
   if (publicRepo) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
   if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold(`${SELF} fix`)} stops that.`);
   const section = (title: string, lines: Line[]): void => {
@@ -412,7 +417,7 @@ async function runReport(): Promise<void> {
   section('By workflow', r.workflows);
   section('By who started it', r.actors);
   if (history.length >= 1000) print(yellow('\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days.'));
-  print(dim(`\nWorked out from job times and prices checked ${PRICES_CHECKED_ON}. GitHub's invoice has the final word.`));
+  print(dim(`\n${sourceNote('measured')} GitHub's invoice has the final word.`));
 }
 
 async function runStop(): Promise<void> {

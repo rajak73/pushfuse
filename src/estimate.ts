@@ -1,4 +1,4 @@
-import { billedMinutes } from './pricing.ts';
+import { billedMinutes } from '@pushfuse/core/pricing';
 import type { JobRun } from './workflow.ts';
 
 interface Seen {

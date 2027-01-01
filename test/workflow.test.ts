@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { priceRunner } from '@pushfuse/core/pricing';
 import { burstCost, expectedCost, history, plainName, lowestCost, worstCost } from '../src/estimate.ts';
-import { priceRunner } from '../src/pricing.ts';
 import { scan } from '../src/scan.ts';
 import { cancelsOldRuns, expandMatrix, jobsForPush } from '../src/workflow.ts';
 import { wf } from './helpers.ts';

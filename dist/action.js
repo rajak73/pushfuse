@@ -7369,6 +7369,61 @@ var require_dist = __commonJS({
 // src/action.ts
 import { appendFileSync, readFileSync } from "node:fs";
 
+// packages/core/src/money.ts
+var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+// packages/core/src/pricing.ts
+var PRICE_LIST = { version: "2026-12-30" };
+var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
+var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
+var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
+var WINDOWS_ARM = { 2: 8e-3, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
+var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
+var HOSTED_DEFAULT_TIMEOUT = 360;
+var SLIM_TIMEOUT = 15;
+function priceRunner(labels) {
+  const label = labels.join(", ") || "unknown";
+  const all = labels.map((l2) => l2.toLowerCase());
+  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
+  const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
+  if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
+  if (all.some((x) => x.includes("gpu"))) {
+    const os = all.some((x) => x.includes("windows")) ? "windows" : "linux";
+    return { ...base, usdPerMinute: GPU_4_CORE[os], standard: false, guessed: true };
+  }
+  const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? "";
+  if (l === "ubuntu-slim") return { ...base, usdPerMinute: 2e-3, defaultTimeout: SLIM_TIMEOUT };
+  if (/^macos-/.test(l)) {
+    if (/xlarge$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.102, standard: false };
+    if (/large$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.077, standard: false };
+    return { ...base, macos: true, usdPerMinute: 0.062 };
+  }
+  if (/^ubuntu-(latest|\d\d\.\d\d)$/.test(l)) return { ...base, usdPerMinute: 6e-3 };
+  if (/^ubuntu-\d\d\.\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 5e-3 };
+  if (/^windows-(latest|20\d\d)$/.test(l)) return { ...base, usdPerMinute: 0.01 };
+  if (/^windows-\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 0.01 };
+  const cores = Number(/(\d+)[-_ ]?(?:v?cpus?|cores?)\b/.exec(l)?.[1] ?? 0);
+  if (cores) {
+    const arm = /arm/.test(l);
+    const table2 = /windows/.test(l) ? arm ? WINDOWS_ARM : WINDOWS_X64 : arm ? LINUX_ARM : LINUX_X64;
+    const usd2 = table2[cores];
+    if (usd2 !== void 0) return { ...base, usdPerMinute: usd2, standard: false, guessed: true };
+  }
+  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 6e-3, standard: false, guessed: true };
+}
+var billedMinutes = (minutes) => minutes <= 0 ? 0 : Math.max(1, Math.ceil(minutes));
+
+// packages/core/src/sources.ts
+var HOW = {
+  estimated: "the jobs the workflow files start",
+  measured: "how long the jobs GitHub ran took",
+  invoiced: "GitHub's billing usage report"
+};
+function sourceNote(source) {
+  if (source === "invoiced") return `Invoiced dollars come from ${HOW.invoiced}.`;
+  return `Dollars are ${source}: ${HOW[source]}, at GitHub's list prices of ${PRICE_LIST.version}, before the usage your plan includes.`;
+}
+
 // src/config.ts
 var import_yaml = __toESM(require_dist(), 1);
 var CONFIG_FILE = ".pushfuse.yml";
@@ -7416,46 +7471,15 @@ function parseConfig(text) {
   };
 }
 
-// src/pricing.ts
-var PRICE_LIST = { version: "2026-12-30" };
-var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
-var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
-var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
-var WINDOWS_ARM = { 2: 8e-3, 4: 0.014, 8: 0.026, 16: 0.05, 32: 0.098, 64: 0.194 };
-var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
-var HOSTED_DEFAULT_TIMEOUT = 360;
-var SLIM_TIMEOUT = 15;
-function priceRunner(labels) {
-  const label = labels.join(", ") || "unknown";
-  const all = labels.map((l2) => l2.toLowerCase());
-  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
-  const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
-  if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
-  if (all.some((x) => x.includes("gpu"))) {
-    const os = all.some((x) => x.includes("windows")) ? "windows" : "linux";
-    return { ...base, usdPerMinute: GPU_4_CORE[os], standard: false, guessed: true };
-  }
-  const l = all.find((x) => /ubuntu|linux|windows|macos/.test(x)) ?? all[0] ?? "";
-  if (l === "ubuntu-slim") return { ...base, usdPerMinute: 2e-3, defaultTimeout: SLIM_TIMEOUT };
-  if (/^macos-/.test(l)) {
-    if (/xlarge$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.102, standard: false };
-    if (/large$/.test(l)) return { ...base, macos: true, usdPerMinute: 0.077, standard: false };
-    return { ...base, macos: true, usdPerMinute: 0.062 };
-  }
-  if (/^ubuntu-(latest|\d\d\.\d\d)$/.test(l)) return { ...base, usdPerMinute: 6e-3 };
-  if (/^ubuntu-\d\d\.\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 5e-3 };
-  if (/^windows-(latest|20\d\d)$/.test(l)) return { ...base, usdPerMinute: 0.01 };
-  if (/^windows-\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 0.01 };
-  const cores = Number(/(\d+)[-_ ]?(?:v?cpus?|cores?)\b/.exec(l)?.[1] ?? 0);
-  if (cores) {
-    const arm = /arm/.test(l);
-    const table2 = /windows/.test(l) ? arm ? WINDOWS_ARM : WINDOWS_X64 : arm ? LINUX_ARM : LINUX_X64;
-    const usd2 = table2[cores];
-    if (usd2 !== void 0) return { ...base, usdPerMinute: usd2, standard: false, guessed: true };
-  }
-  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 6e-3, standard: false, guessed: true };
+// packages/core/src/billing.ts
+var minutesBetween = (from, to) => (to - Date.parse(from)) / 6e4;
+function billJob(job, publicRepo, now) {
+  if (!job.started_at || job.conclusion === "skipped" || job.status === "queued" || job.labels.length === 0) return { minutes: 0, usd: 0 };
+  const runner = priceRunner(job.labels);
+  const end = job.completed_at ? Date.parse(job.completed_at) : now;
+  const minutes = billedMinutes(Math.max(minutesBetween(job.started_at, end), 1 / 60));
+  return { minutes: runner.selfHosted ? 0 : minutes, usd: publicRepo && runner.standard ? 0 : minutes * runner.usdPerMinute };
 }
-var billedMinutes = (minutes) => minutes <= 0 ? 0 : Math.max(1, Math.ceil(minutes));
 
 // src/github.ts
 var GitHubError = class extends Error {
@@ -7695,14 +7719,6 @@ var GitHub = class {
     }
   }
 };
-var minutesBetween = (from, to) => (to - Date.parse(from)) / 6e4;
-function billJob(job, publicRepo, now) {
-  if (!job.started_at || job.conclusion === "skipped" || job.status === "queued" || job.labels.length === 0) return { minutes: 0, usd: 0 };
-  const runner = priceRunner(job.labels);
-  const end = job.completed_at ? Date.parse(job.completed_at) : now;
-  const minutes = billedMinutes(Math.max(minutesBetween(job.started_at, end), 1 / 60));
-  return { minutes: runner.selfHosted ? 0 : minutes, usd: publicRepo && runner.standard ? 0 : minutes * runner.usdPerMinute };
-}
 
 // src/decision.ts
 var FAILURE_POLICIES = ["open", "auto", "closed"];
@@ -7735,7 +7751,6 @@ function decide(facts, policy) {
 }
 
 // src/limits.ts
-var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 function passedLimit(u, limits) {
   if (u.branchPushesLastHour > limits.pushesPerHour) {
     return { scope: "branch", reason: `this would be push ${u.branchPushesLastHour} to the branch in an hour, and the limit is ${limits.pushesPerHour}` };
@@ -7747,17 +7762,6 @@ function passedLimit(u, limits) {
     return { scope: "repo", reason: `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}` };
   }
   return void 0;
-}
-
-// src/sources.ts
-var HOW = {
-  estimated: "the jobs the workflow files start",
-  measured: "how long the jobs GitHub ran took",
-  invoiced: "GitHub's billing usage report"
-};
-function sourceNote(source) {
-  if (source === "invoiced") return `Invoiced dollars come from ${HOW.invoiced}.`;
-  return `Dollars are ${source}: ${HOW[source]}, at GitHub's list prices of ${PRICE_LIST.version}, before the usage your plan includes.`;
 }
 
 // src/report.ts

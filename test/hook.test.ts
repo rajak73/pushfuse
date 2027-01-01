@@ -3,9 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
+import { PRICE_LIST } from '@pushfuse/core/pricing';
 import { parseConfig } from '../src/config.ts';
 import { parseRefs } from '../src/hook.ts';
-import { PRICE_LIST } from '../src/pricing.ts';
 import { cleanEnv, cli, gitRepo, run } from './helpers.ts';
 
 const WORKFLOW = `on: { push: { paths-ignore: ['docs/**'] } }

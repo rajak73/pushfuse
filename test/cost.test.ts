@@ -1,9 +1,9 @@
 // Where the dollars come from: the versioned price list, the source every figure names, and the report as CSV.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PRICE_LIST, priceRunner } from '../src/pricing.ts';
+import { PRICE_LIST, priceRunner } from '@pushfuse/core/pricing';
+import { basis, sourceNote } from '@pushfuse/core/sources';
 import { type RunWithJobs, buildReport, jobCosts, reportCsv } from '../src/report.ts';
-import { basis, sourceNote } from '../src/sources.ts';
 import { NOW, cli, fakeGitHub, makeJob, makeRun, routes, runAction, tempDir, write } from './helpers.ts';
 
 const SIZES = [1, 2, 4, 8, 16, 32, 64, 96];

@@ -1,6 +1,6 @@
+import { type Runner, priceRunner } from '@pushfuse/core/pricing';
 import { parse } from 'yaml';
 import { type Context, Json, UNKNOWN, type Value, YOU, condition, resolve } from './expr.ts';
-import { type Runner, priceRunner } from './pricing.ts';
 import { type EventName, type PushScenario, branchAllows, eventsFor, normaliseOn } from './triggers.ts';
 
 type Dict = Record<string, unknown>;

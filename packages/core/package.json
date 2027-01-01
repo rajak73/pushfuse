@@ -1,0 +1,14 @@
+{
+  "name": "@pushfuse/core",
+  "version": "0.0.0",
+  "private": true,
+  "description": "What the pushfuse CLI, the action and the PushFuse server share: GitHub's prices and how it bills a job.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./billing": "./src/billing.ts",
+    "./money": "./src/money.ts",
+    "./pricing": "./src/pricing.ts",
+    "./sources": "./src/sources.ts"
+  }
+}

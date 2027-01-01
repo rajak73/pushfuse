@@ -5,5 +5,5 @@
     "allowImportingTsExtensions": true, "erasableSyntaxOnly": true, "verbatimModuleSyntax": true,
     "types": ["node"], "skipLibCheck": true
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "packages"]
 }

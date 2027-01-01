@@ -1,11 +1,11 @@
 import { appendFileSync, readFileSync } from 'node:fs';
+import { usd } from '@pushfuse/core/money';
+import { sourceNote } from '@pushfuse/core/sources';
 import { CONFIG_FILE, type Config, ConfigError, DEFAULTS, parseConfig } from './config.ts';
 import { DEFAULT_FAILURE_POLICY, type Decision, FAILURE_POLICIES, type FailurePolicy, decide, stricter } from './decision.ts';
 import { DEFAULT_JOB_REQUESTS, type Gap, type GateResult, gate } from './gate.ts';
 import { GitHub, GitHubError } from './github.ts';
-import { usd } from './limits.ts';
 import { OVERRIDE_HOURS, checkOverride } from './override.ts';
-import { sourceNote } from './sources.ts';
 
 interface Event {
   number?: number;

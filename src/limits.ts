@@ -1,3 +1,4 @@
+import { usd } from '@pushfuse/core/money';
 import type { Config } from './config.ts';
 
 /**
@@ -13,8 +14,6 @@ export interface Usage {
   /** Dollars the repository used in the last 24 hours. */
   repoUsd: number;
 }
-
-export const usd = (n: number): string => (n > 0 && n < 0.01 ? '<$0.01' : `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 
 /** A limit that was passed. Branch limits can be lifted for one pull request, the one for the repository cannot. */
 export interface Passed {

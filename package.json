@@ -15,6 +15,9 @@
     "LICENSE",
     "THIRD_PARTY.md"
   ],
+  "workspaces": [
+    "packages/*"
+  ],
   "engines": {
     "node": ">=22"
   },

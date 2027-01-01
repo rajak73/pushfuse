@@ -1,91 +1,22 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { type TestContext, test } from 'node:test';
-import type { Job, Run } from '../src/github.ts';
+import { test } from 'node:test';
 import { buildReport } from '../src/report.ts';
-import { ACTION, type Route, cli, fakeGitHub, gitRepo, run, tempDir, write } from './helpers.ts';
-
-// One clock for the whole file. With two, a job of 10 minutes can last a millisecond longer, and is billed as 11.
-const NOW = Date.now();
-const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
-
-const makeRun = (id: number, minutesAgo: number, extra: Partial<Run> = {}): Run => ({
-  id,
-  name: 'CI',
-  path: '.github/workflows/ci.yml',
-  head_branch: 'feature/x',
-  head_sha: `sha${id}`,
-  event: 'push',
-  status: 'completed',
-  conclusion: 'success',
-  created_at: ago(minutesAgo),
-  updated_at: ago(0),
-  html_url: '',
-  actor: { login: 'bot' },
-  head_repository: { full_name: 'me/app' },
-  ...extra,
-});
-const makeJob = (start: number, minutes: number, extra: Partial<Job> = {}): Job => ({
-  name: 'test',
-  labels: ['ubuntu-latest'],
-  status: 'completed',
-  conclusion: 'success',
-  started_at: ago(start),
-  completed_at: ago(start - minutes),
-  ...extra,
-});
-
-function routes(runs: Run[], jobs: Record<number, Job[]>, more: Route = () => undefined): Route {
-  return (url, method) => {
-    const hit = more(url, method);
-    if (hit) return hit;
-    if (url.pathname === '/repos/me/app') return { body: { private: true } };
-    if (url.pathname === '/repos/me/app/actions/runs') {
-      const status = url.searchParams.get('status');
-      const list = status ? runs.filter((r) => r.status === status) : runs;
-      const page = Number(url.searchParams.get('page') ?? 1);
-      return { body: { workflow_runs: list.slice((page - 1) * 100, page * 100) } };
-    }
-    const id = /\/actions\/runs\/(\d+)\/jobs$/.exec(url.pathname)?.[1];
-    return id ? { body: { jobs: jobs[Number(id)] ?? [] } } : undefined;
-  };
-}
-
-async function runAction(t: TestContext, route: Route, inputs: Record<string, string> = {}, event: object = {}) {
-  const { url, calls } = await fakeGitHub(t, route);
-  const dir = tempDir(t);
-  write(dir, { 'event.json': JSON.stringify({ repository: { private: true }, ...event }), summary: '', output: '' });
-  const env: NodeJS.ProcessEnv = {
-    GITHUB_API_URL: url,
-    GITHUB_REPOSITORY: 'me/app',
-    GITHUB_REF_NAME: 'feature/x',
-    GITHUB_SHA: 'sha1',
-    GITHUB_EVENT_PATH: join(dir, 'event.json'),
-    GITHUB_STEP_SUMMARY: join(dir, 'summary'),
-    GITHUB_OUTPUT: join(dir, 'output'),
-  };
-  for (const [k, v] of Object.entries({ token: 't', 'override-label': 'pushfuse-override', ...inputs })) env[`INPUT_${k.toUpperCase()}`] = v;
-  const result = await run(process.execPath, [ACTION], dir, env);
-  return { ...result, calls, summary: readFileSync(join(dir, 'summary'), 'utf8'), output: readFileSync(join(dir, 'output'), 'utf8') };
-}
+import { NOW, type Route, cli, fakeGitHub, gitRepo, jobCalls, makeJob, makeRun, routes, runAction, tempDir, write } from './helpers.ts';
 
 test('the action holds under the limits and blows over them', async (t) => {
   const runs = [makeRun(1, 1), makeRun(2, 90), makeRun(3, 100, { head_branch: 'other' })];
   const jobs = { 1: [makeJob(1, 1)], 2: [makeJob(90, 9.5)], 3: [makeJob(100, 50)] };
   const ok = await runAction(t, routes(runs, jobs));
   assert.equal(ok.code, 0, ok.out);
-  assert.equal(ok.output, 'blown=false\npartial=false\n');
+  assert.equal(ok.output, 'blown=false\npartial=false\ndecision=allow\nreason=within-limits\n');
   assert.match(ok.summary, /This branch in 24 hours \| \$0\.07 \| \$20\.00/);
   assert.match(ok.summary, /repository in 24 hours \| \$0\.37/);
 
   const blown = await runAction(t, routes(runs, jobs), { 'usd-per-branch-per-day': '0.05' });
   assert.equal(blown.code, 1);
-  assert.equal(blown.output, 'blown=true\npartial=true\n');
+  assert.equal(blown.output, 'blown=true\npartial=true\ndecision=block\nreason=over-limit\n');
   assert.match(blown.out, /::error title=Fuse blown::Stopped because this branch would reach \$0\.07/);
 });
-
-const jobCalls = (calls: string[]) => calls.filter((call) => call.endsWith('/jobs'));
 
 test('the fuse bounds job requests across a busy day and still counts every recent push', async (t) => {
   const runs = Array.from({ length: 300 }, (_, i) => makeRun(i + 1, 2 + i, { head_branch: 'other' }));
@@ -185,13 +116,14 @@ test('a limit reached on the first page stops before a failing second page', asy
   assert.match(blown.output, /^partial=true$/m);
   assert.match(blown.summary, /this repository would reach/);
 
+  // The failing page is asked for twice, because a server error is often gone a moment later.
   const unknown = await runAction(t, api);
   assert.equal(unknown.code, 0);
-  assert.equal(jobCalls(unknown.calls).length, 2);
+  assert.equal(jobCalls(unknown.calls).length, 3);
   assert.match(unknown.out, /could not check::GitHub answered 500/);
   assert.match(unknown.summary, /counted 0 of 1 runs in full/i);
   assert.match(unknown.summary, /This branch in 24 hours \| \$0\.60/);
-  assert.equal(unknown.output, 'blown=false\npartial=true\n');
+  assert.equal(unknown.output, 'blown=false\npartial=true\ndecision=warn\nreason=unavailable\n');
 });
 
 test('the last available request can finish an exact page without probing for another', async (t) => {
@@ -236,13 +168,19 @@ test('the action reads limits from the default branch', async (t) => {
   assert.match(r.out, /the limit is 0/);
 });
 
-test('a label on the pull request lets it through', async (t) => {
+test('a label on the pull request lets it through when a person with write access added it', async (t) => {
   const event = { pull_request: { number: 7, head: { sha: 'sha1', ref: 'feature/x', repo: { full_name: 'me/app' } } } };
-  const label: Route = (url) => (url.pathname === '/repos/me/app/issues/7/labels' ? { body: [{ name: 'pushfuse-override' }] } : undefined);
+  const added = { event: 'labeled', created_at: new Date(NOW - 60_000).toISOString(), actor: { login: 'lead', type: 'User' }, label: { name: 'pushfuse-override' }, performed_via_github_app: null };
+  const label: Route = (url) => {
+    if (url.pathname === '/repos/me/app/issues/7/labels') return { body: [{ name: 'pushfuse-override' }] };
+    if (url.pathname === '/repos/me/app/issues/7/events') return { body: [added] };
+    if (url.pathname === '/repos/me/app/collaborators/lead/permission') return { body: { permission: 'write' } };
+  };
   const limits = { 'pushes-per-hour': '0' };
   const through = await runAction(t, routes([], {}, label), limits, event);
-  assert.equal(through.code, 0);
+  assert.equal(through.code, 0, through.out);
   assert.match(through.out, /::warning/);
+  assert.equal(through.outputs.reason, 'override');
   const without: Route = (url) => (url.pathname.endsWith('/labels') ? { body: [] } : undefined);
   assert.equal((await runAction(t, routes([], {}, without), limits, event)).code, 1);
 });
@@ -251,7 +189,7 @@ test('the action lets the build go on when GitHub does not answer', async (t) =>
   const r = await runAction(t, () => ({ status: 500, body: {} }));
   assert.equal(r.code, 0);
   assert.match(r.out, /::warning title=pushfuse could not check::GitHub answered 500/);
-  assert.equal(r.output, 'blown=false\npartial=true\n');
+  assert.equal(r.output, 'blown=false\npartial=true\ndecision=warn\nreason=unavailable\n');
 });
 
 test('the action fails on a setting it cannot read, because a silent limit is no limit', async (t) => {

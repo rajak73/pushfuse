@@ -19,7 +19,7 @@ export interface Report {
 type RunWithJobs = { run: Run; jobs: Job[] };
 
 export async function fetchHistory(gh: GitHub, since: Date, maxRuns = 1000): Promise<RunWithJobs[]> {
-  const runs = (await gh.runsSince(since)).slice(0, maxRuns);
+  const runs = (await gh.runsSince(since)).runs.slice(0, maxRuns);
   return mapLimit(runs, 10, async (run) => ({ run, jobs: await gh.jobs(run.id) }));
 }
 

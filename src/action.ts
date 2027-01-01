@@ -1,8 +1,10 @@
 import { appendFileSync, readFileSync } from 'node:fs';
-import { CONFIG_FILE, ConfigError, DEFAULTS, parseConfig } from './config.ts';
-import { DEFAULT_JOB_REQUESTS, type GateResult, gate } from './gate.ts';
-import { GitHub } from './github.ts';
+import { CONFIG_FILE, type Config, ConfigError, DEFAULTS, parseConfig } from './config.ts';
+import { DEFAULT_FAILURE_POLICY, type Decision, FAILURE_POLICIES, type FailurePolicy, decide, stricter } from './decision.ts';
+import { DEFAULT_JOB_REQUESTS, type Gap, type GateResult, gate } from './gate.ts';
+import { GitHub, GitHubError } from './github.ts';
 import { usd } from './limits.ts';
+import { OVERRIDE_HOURS, checkOverride } from './override.ts';
 
 interface Event {
   number?: number;
@@ -10,91 +12,238 @@ interface Event {
   pull_request?: { number: number; head: { sha: string; ref: string; repo: { full_name: string } | null } };
 }
 
+/** What one check uses. Every field but the label can come from an input of the same name. */
+interface Settings {
+  limits: Config['limits'];
+  maxJobRequests: number;
+  failurePolicy: FailurePolicy;
+  overrideLabel: string;
+}
+
+const DEFAULT_LABEL = 'pushfuse-override';
 const env = process.env;
 const input = (name: string): string => (env[`INPUT_${name.toUpperCase()}`] ?? '').trim();
 const escape = (s: string): string => s.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
 
-function limit(name: string, fallback: number): number {
+function number(name: string): number | undefined {
   const raw = input(name);
-  if (!raw) return fallback;
+  if (!raw) return undefined;
   const n = Number(raw);
   if (!(n >= 0)) throw new ConfigError(`${name} should be a number, 0 or more`);
   return n;
 }
 
-function finish(result: GateResult, publicRepo: boolean, note = ''): void {
-  const { usage, reason, limits } = result;
+/** The inputs as given. Limits left empty take the value in .pushfuse.yml. */
+type Inputs = Omit<Settings, 'limits'> & { limits: Partial<Config['limits']> };
+
+/** Read before any request, so that a typo fails even when GitHub does not answer. */
+function readInputs(): Inputs {
+  const maxJobRequests = number('max-job-requests') ?? DEFAULT_JOB_REQUESTS;
+  if (!Number.isSafeInteger(maxJobRequests)) throw new ConfigError('max-job-requests should be a whole number, 0 or more');
+  const policy = input('failure-policy') || DEFAULT_FAILURE_POLICY;
+  if (!(FAILURE_POLICIES as readonly string[]).includes(policy)) {
+    throw new ConfigError(`failure-policy should be "open", "auto" or "closed", not "${policy}"`);
+  }
+  return {
+    limits: { pushesPerHour: number('pushes-per-hour'), usdPerBranchPerDay: number('usd-per-branch-per-day'), usdPerDay: number('usd-per-day') },
+    maxJobRequests,
+    failurePolicy: policy as FailurePolicy,
+    overrideLabel: input('override-label'),
+  };
+}
+
+/**
+ * The tightest settings that agree with both: lower limits, more job reads, the stricter policy, and no label
+ * but the default one. A label of any other name could be one that maintainers add for another reason.
+ */
+function tightest(a: Settings, b: Settings): Settings {
+  return {
+    limits: {
+      pushesPerHour: Math.min(a.limits.pushesPerHour, b.limits.pushesPerHour),
+      usdPerBranchPerDay: Math.min(a.limits.usdPerBranchPerDay, b.limits.usdPerBranchPerDay),
+      usdPerDay: Math.min(a.limits.usdPerDay, b.limits.usdPerDay),
+    },
+    maxJobRequests: Math.max(a.maxJobRequests, b.maxJobRequests),
+    failurePolicy: stricter(a.failurePolicy, b.failurePolicy),
+    overrideLabel: stricterLabel(a.overrideLabel, b.overrideLabel),
+  };
+}
+
+/** No label is stricter than any. Two different names leave only the default one. */
+function stricterLabel(a: string, b: string): string {
+  if (a === '' || b === '') return '';
+  return a === b ? a : DEFAULT_LABEL;
+}
+
+/** The inputs whose value differs, by the names people write in the workflow. */
+function changed(a: Settings, b: Settings): string[] {
+  const out: string[] = [];
+  if (a.limits.pushesPerHour !== b.limits.pushesPerHour) out.push('pushes-per-hour');
+  if (a.limits.usdPerBranchPerDay !== b.limits.usdPerBranchPerDay) out.push('usd-per-branch-per-day');
+  if (a.limits.usdPerDay !== b.limits.usdPerDay) out.push('usd-per-day');
+  if (a.maxJobRequests !== b.maxJobRequests) out.push('max-job-requests');
+  if (a.failurePolicy !== b.failurePolicy) out.push('failure-policy');
+  if (a.overrideLabel !== b.overrideLabel) out.push('override-label');
+  return out;
+}
+
+/**
+ * True when this run uses the default branch's own workflows, so the inputs were written there: on the default
+ * branch itself, and when the .github folder of the commit whose workflow runs is the default branch's.
+ * When GitHub cannot say, the answer is no, which only keeps inputs from loosening anything.
+ */
+async function runsDefaultWorkflows(gh: GitHub, defaultBranch: string | undefined, pr: boolean): Promise<boolean> {
+  if (!pr && defaultBranch && env.GITHUB_REF === `refs/heads/${defaultBranch}`) return true;
+  const sha = env.GITHUB_WORKFLOW_SHA || env.GITHUB_SHA;
+  if (!sha) return false;
+  try {
+    const [here, there] = await Promise.all([gh.folderId('.github', sha), gh.folderId('.github')]);
+    return here !== '' && here === there;
+  } catch {
+    return false;
+  }
+}
+
+const definedOnly = <T extends object>(o: T): Partial<T> =>
+  Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
+
+/**
+ * The settings this run checks with. The inputs count as given when they loosen nothing that the default branch
+ * sets, or when the run uses the default branch's workflows. Otherwise they may only tighten, and the ones that
+ * would have loosened something are named.
+ */
+async function settle(gh: GitHub, config: Config, wanted: Inputs, defaultBranch: string | undefined, pr: boolean): Promise<{ settings: Settings; notUsed: string[] }> {
+  const guarded: Settings = { limits: config.limits, maxJobRequests: DEFAULT_JOB_REQUESTS, failurePolicy: DEFAULT_FAILURE_POLICY, overrideLabel: DEFAULT_LABEL };
+  const asked: Settings = { ...wanted, limits: { ...config.limits, ...definedOnly(wanted.limits) } };
+  const safe = tightest(asked, guarded);
+  const looser = changed(asked, safe);
+  // Two requests, made only when an input asks for more than the default branch allows.
+  if (looser.length === 0 || (await runsDefaultWorkflows(gh, defaultBranch, pr))) return { settings: asked, notUsed: [] };
+  return { settings: safe, notUsed: looser };
+}
+
+function table(result: GateResult, publicRepo: boolean): string {
+  const { usage, limits } = result;
+  const cap = (n: number, format: (n: number) => string = String): string => (Number.isFinite(n) ? format(n) : 'none');
   const rows = [
     '| | Used | Limit |',
     '|---|---:|---:|',
-    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${Number.isFinite(limits.pushesPerHour) ? limits.pushesPerHour : 'none'} |`,
-    ...(publicRepo
-      ? []
-      : [
-          `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${Number.isFinite(limits.usdPerBranchPerDay) ? usd(limits.usdPerBranchPerDay) : 'none'} |`,
-          `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`,
-        ]),
+    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${cap(limits.pushesPerHour)} |`,
   ];
-  const title = reason ? 'Fuse blown' : 'Fuse holds';
-  const partial = result.partial ? `\n\n${result.partial}` : '';
-  const text = `### ${title}\n\n${reason ? `Stopped because ${reason}.\n\n` : ''}${rows.join('\n')}${partial}${note ? `\n\n${note}` : ''}\n`;
-  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, text);
-  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${!!reason}\npartial=${!!result.partial}\n`);
+  // Standard runners are free in public repositories, but larger and unknown ones are not.
+  if (!publicRepo || usage.repoUsd > 0) {
+    rows.push(
+      `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${cap(limits.usdPerBranchPerDay, usd)} |`,
+      `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`,
+    );
+  }
+  return rows.join('\n');
+}
+
+function title({ verdict, code }: Decision): string {
+  if (code === 'settings') return 'pushfuse settings';
+  if (code === 'over-limit') return 'Fuse blown';
+  if (verdict === 'block') return 'Stopped: pushfuse could not check';
+  return verdict === 'warn' ? 'Fuse not fully checked' : 'Fuse holds';
+}
+
+/** The line for the log, which GitHub also shows on the run as an annotation. */
+function annotation({ verdict, code, message }: Decision, label: string): string {
+  const text = escape(message);
+  if (code === 'settings') return `::error title=pushfuse settings::${text}`;
+  if (code === 'over-limit') return `::error title=Fuse blown::${text}`;
+  if (verdict === 'block') return `::error title=pushfuse could not check::${text}`;
+  if (verdict === 'warn') return `::warning title=pushfuse could not check::${text}`;
+  if (code === 'override') return `::warning title=pushfuse::${escape(`${message} The "${label}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
+  return 'Fuse holds.';
+}
+
+/** Write the summary, the outputs and the log line, and fail the step when the build must stop. */
+function report(decision: Decision, result: GateResult | undefined, publicRepo: boolean, notes: string[], label: string): void {
+  const { verdict, code, message } = decision;
+  const parts = [`### ${title(decision)}`];
+  if (code !== 'within-limits') parts.push(message);
+  if (result) parts.push(table(result, publicRepo));
+  if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
+  parts.push(...notes);
+  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join('\n\n')}\n`);
+  // blown and partial come first, as they always have.
+  const partial = !result || !!result.partial;
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === 'over-limit'}\npartial=${partial}\ndecision=${verdict}\nreason=${code}\n`);
+  console.log(annotation(decision, label));
+  if (verdict === 'block' || verdict === 'require-approval') process.exitCode = 1;
+}
+
+/** A failure to read what every answer needs. A run list the token cannot see is a missing permission. */
+function failureGap(error: unknown): Gap {
+  if (!(error instanceof GitHubError)) return { kind: 'unavailable', detail: `pushfuse failed: ${(error as Error).message}` };
+  const kind = error.kind === 'not-found' ? 'forbidden' : error.kind;
+  const need = kind === 'forbidden' ? ' The job needs "actions: read", "contents: read" and "pull-requests: read".' : '';
+  return { kind, detail: `${error.message}${need}`, retryAt: error.retryAt };
 }
 
 async function main(): Promise<void> {
-  const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, 'utf8')) as Event;
-  const slug = env.GITHUB_REPOSITORY!;
-  const gh = new GitHub(slug, input('token'));
+  const wanted = readInputs();
+  // Until the inputs are known to come from the default branch, they may only make the check stricter.
+  let policy = stricter(wanted.failurePolicy, DEFAULT_FAILURE_POLICY);
+  let label = wanted.overrideLabel === '' ? '' : DEFAULT_LABEL;
+  let publicRepo = false;
+  let result: GateResult | undefined;
+  let decision: Decision;
+  const notes: string[] = [];
+  try {
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, 'utf8')) as Event;
+    const pr = event.pull_request;
+    const defaultBranch = event.repository?.default_branch;
+    publicRepo = event.repository?.private === false;
+    const slug = env.GITHUB_REPOSITORY!;
+    const gh = new GitHub(slug, input('token'));
 
-  // Read the limits from the default branch, so a branch cannot raise its own.
-  const file = await gh.file(CONFIG_FILE);
-  const config = file === undefined ? DEFAULTS : parseConfig(file);
-  const limits = {
-    pushesPerHour: limit('pushes-per-hour', config.limits.pushesPerHour),
-    usdPerBranchPerDay: limit('usd-per-branch-per-day', config.limits.usdPerBranchPerDay),
-    usdPerDay: limit('usd-per-day', config.limits.usdPerDay),
-  };
-  const maxJobRequests = limit('max-job-requests', DEFAULT_JOB_REQUESTS);
-  if (!Number.isSafeInteger(maxJobRequests)) throw new ConfigError('max-job-requests should be a whole number, 0 or more');
-  const publicRepo = event.repository?.private === false;
-  const pr = event.pull_request;
-  const result = await gate(gh, {
-    branch: pr?.head.ref ?? env.GITHUB_REF_NAME!,
-    headRepository: pr?.head.repo?.full_name ?? slug,
-    sha: pr?.head.sha ?? env.GITHUB_SHA!,
-    limits,
-    maxJobRequests,
-    // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
-    defaultBranch: pr ? undefined : event.repository?.default_branch,
-    publicRepo,
-  });
+    // Read the limits from the default branch, so a branch cannot raise its own.
+    const file = await gh.file(CONFIG_FILE);
+    const config = file === undefined ? DEFAULTS : parseConfig(file);
+    const { settings, notUsed } = await settle(gh, config, wanted, defaultBranch, !!pr);
+    if (notUsed.length) {
+      const note = `This run does not use the default branch's workflows, so inputs may only tighten what it sets. Not used: ${notUsed.join(', ')}.`;
+      console.log(`::notice title=pushfuse::${escape(note)}`);
+      notes.push(note);
+    }
+    policy = settings.failurePolicy;
+    label = settings.overrideLabel;
 
-  const label = input('override-label');
-  if (result.reason && label && pr && (await gh.labels(pr.number)).includes(label)) {
-    console.log(`::warning title=pushfuse::${escape(`Over the limit (${result.reason}), but the "${label}" label lets it through.`)}`);
-    finish({ ...result, reason: undefined }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
-    return;
+    result = await gate(gh, {
+      branch: pr?.head.ref ?? env.GITHUB_REF_NAME!,
+      // The fork of a pull request can be gone. Its runs then have no repository either, so match those.
+      headRepository: pr ? (pr.head.repo?.full_name ?? '') : slug,
+      sha: pr?.head.sha ?? env.GITHUB_SHA!,
+      limits: settings.limits,
+      maxJobRequests: settings.maxJobRequests,
+      // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
+      defaultBranch: pr ? undefined : defaultBranch,
+      publicRepo,
+      override: pr && settings.overrideLabel ? () => checkOverride(gh, pr.number, settings.overrideLabel) : undefined,
+    });
+    if (result.guessed.length) {
+      notes.push(`Priced as a guess: ${result.guessed.join(', ')}. GitHub's price list does not have these labels, so they cost what the smallest paid runner does, in public repositories too.`);
+    }
+    decision = decide({ ...result, canOverride: !!pr && !!label }, policy);
+    // A gap decides over the label, so say that the label was accepted too.
+    if (result.lifted && decision.code !== 'override') notes.push(`The branch limits were lifted: ${result.override?.note}`);
+  } catch (e) {
+    if (e instanceof ConfigError) throw e;
+    decision = decide({ gap: failureGap(e), canOverride: false }, policy);
   }
-  finish(result, publicRepo);
-  if (result.reason) {
-    const help = label && pr ? ` To run it anyway, add the "${label}" label and re-run this job.` : '';
-    console.log(`::error title=Fuse blown::${escape(`Stopped because ${result.reason}.${help}`)}`);
-    process.exitCode = 1;
-  } else if (result.warning) console.log(`::warning title=pushfuse could not check::${escape(result.warning)}`);
-  else console.log('Fuse holds.');
+  report(decision, result, publicRepo, notes, label);
 }
 
 try {
   await main();
 } catch (e) {
-  const message = escape((e as Error).message);
-  if (e instanceof ConfigError) {
-    console.log(`::error title=pushfuse settings::${message}`);
-    process.exitCode = 1;
-  } else {
-    // If GitHub is down or a permission is missing, let the build go on and say so.
-    console.log(`::warning title=pushfuse could not check::${message}`);
-    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, 'blown=false\npartial=true\n');
+  // Something the person wrote is wrong, so no check ran. Stop and say what, because a silent limit is no limit.
+  if (e instanceof ConfigError) report({ verdict: 'block', code: 'settings', message: e.message }, undefined, false, [], '');
+  else {
+    // Only writing the result can fail here. Say so, and leave the build to the policy that was asked for.
+    console.log(`::error title=pushfuse failed::${escape((e as Error).message)}`);
+    if (input('failure-policy') === 'closed') process.exitCode = 1;
   }
 }

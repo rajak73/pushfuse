@@ -5,6 +5,7 @@ import { DEFAULT_JOB_REQUESTS, type Gap, type GateResult, gate } from './gate.ts
 import { GitHub, GitHubError } from './github.ts';
 import { usd } from './limits.ts';
 import { OVERRIDE_HOURS, checkOverride } from './override.ts';
+import { sourceNote } from './sources.ts';
 
 interface Event {
   number?: number;
@@ -122,6 +123,9 @@ async function settle(gh: GitHub, config: Config, wanted: Inputs, defaultBranch:
   return { settings: safe, notUsed: looser };
 }
 
+/** Standard runners are free in public repositories, but larger and unknown ones are not. */
+const showsDollars = (result: GateResult, publicRepo: boolean): boolean => !publicRepo || result.usage.repoUsd > 0;
+
 function table(result: GateResult, publicRepo: boolean): string {
   const { usage, limits } = result;
   const cap = (n: number, format: (n: number) => string = String): string => (Number.isFinite(n) ? format(n) : 'none');
@@ -130,8 +134,7 @@ function table(result: GateResult, publicRepo: boolean): string {
     '|---|---:|---:|',
     `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${cap(limits.pushesPerHour)} |`,
   ];
-  // Standard runners are free in public repositories, but larger and unknown ones are not.
-  if (!publicRepo || usage.repoUsd > 0) {
+  if (showsDollars(result, publicRepo)) {
     rows.push(
       `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${cap(limits.usdPerBranchPerDay, usd)} |`,
       `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`,
@@ -164,6 +167,7 @@ function report(decision: Decision, result: GateResult | undefined, publicRepo: 
   const parts = [`### ${title(decision)}`];
   if (code !== 'within-limits') parts.push(message);
   if (result) parts.push(table(result, publicRepo));
+  if (result && showsDollars(result, publicRepo)) parts.push(sourceNote('measured'));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join('\n\n')}\n`);

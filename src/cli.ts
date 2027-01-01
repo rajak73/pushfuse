@@ -9,32 +9,35 @@ import { isMeasured } from './estimate.ts';
 import type { FileFix } from './edit.ts';
 import { fixRepo } from './fix.ts';
 import { defaultBranch, originSlug, parseSlug, pushScenario, repoRoot, stateDir, tryGit } from './git.ts';
-import { GitHub, findToken, learnDurations } from './github.ts';
+import { type Account, GitHub, GitHubError, findToken, learnDurations } from './github.ts';
 import { guardRepo } from './guard.ts';
 import { arm, checkPush, detectAgent, disarm } from './hook.ts';
 import { Ledger, withinHour } from './ledger.ts';
 import { usd } from './limits.ts';
-import { PRICES_CHECKED_ON } from './pricing.ts';
+import { PRICE_LIST } from './pricing.ts';
+import { LONGEST_JOB_MS, MAX_RECONCILE_DAYS, type Period, type UsageRow, lastFullDays, monthsOf, readUsage, reconcile } from './reconcile.ts';
 import { type RemoteRepo, fetchRepo, readSlug } from './remote.ts';
 import { loadRepo } from './repo.ts';
-import { type Line, buildReport, fetchHistory } from './report.ts';
+import { type Line, buildReport, fetchHistory, jobCosts, reportCsv } from './report.ts';
 import { type Finding, countJobs, scan } from './scan.ts';
+import { basis, sourceNote } from './sources.ts';
 import { SELF, bold, clip, dim, green, red, table, yellow } from './ui.ts';
 import { type Repo, jobsForPush, parseWorkflow } from './workflow.ts';
 
 const HELP = `${bold('pushfuse')}: a fuse for your CI bill
 
-  ${bold('init')}     Scan, then fix, guard and arm in one go. Asks before it changes anything.
-  ${bold('scan')}     What one push can cost, and what makes it expensive. Works offline.
-           Add owner/name to look at a repository on GitHub instead of this one.
-  ${bold('fix')}      Add missing time limits and stop outdated runs. Shows the change first.
-  ${bold('arm')}      Install a git hook that stops pushes once a limit is reached.
-  ${bold('guard')}    Put the same limit in front of your jobs on GitHub. Shows the change first.
-  ${bold('disarm')}   Remove the hook.
-  ${bold('status')}   What this clone has pushed in the last 24 hours.
-  ${bold('reset')}    Start the count again after the fuse has blown.
-  ${bold('report')}   Where the minutes really went, from GitHub's run history.
-  ${bold('stop')}     Cancel every run that is queued or running now.
+  ${bold('init')}       Scan, then fix, guard and arm in one go. Asks before it changes anything.
+  ${bold('scan')}       What one push can cost, and what makes it expensive. Works offline.
+             Add owner/name to look at a repository on GitHub instead of this one.
+  ${bold('fix')}        Add missing time limits and stop outdated runs. Shows the change first.
+  ${bold('arm')}        Install a git hook that stops pushes once a limit is reached.
+  ${bold('guard')}      Put the same limit in front of your jobs on GitHub. Shows the change first.
+  ${bold('disarm')}     Remove the hook.
+  ${bold('status')}     What this clone has pushed in the last 24 hours.
+  ${bold('reset')}      Start the count again after the fuse has blown.
+  ${bold('report')}     Where the minutes really went, from GitHub's run history.
+  ${bold('reconcile')}  Compare that, day by day, with what GitHub invoiced. Needs an owner's token.
+  ${bold('stop')}       Cancel every run that is queued or running now.
 
 Options
   --here              scan: use the current branch and committed changes since origin
@@ -44,11 +47,13 @@ Options
   --max-usd <n>       scan: exit with 1 when the worst case for one push is higher
   --timeout <n>       fix, init: time limit for jobs we have no history for (default 30)
   --write             fix, guard: change the files. init: do it without asking
-  --repo <owner/name> report, stop: another repository (default: origin)
+  --repo <owner/name> report, reconcile, stop: another repository (default: origin)
   --days <n>          report: how far back to look (default 7)
+                      reconcile: whole days before today (default 7, at most ${MAX_RECONCILE_DAYS})
   --public            scan: price standard runners at $0, as GitHub does for public repositories
   --yes               stop: really cancel. init: do it without asking
-  --json              scan, report: print JSON
+  --json              scan, report, reconcile: print JSON
+  --csv               report: print one line per billed job, for a spreadsheet
 
 Exit codes
   0  done
@@ -77,6 +82,7 @@ function parse() {
         public: { type: 'boolean' },
         yes: { type: 'boolean' },
         json: { type: 'boolean' },
+        csv: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' },
       },
@@ -163,7 +169,7 @@ async function runScan(name?: string, next = true): Promise<void> {
     print(JSON.stringify({
       ...(remote && { repository: remote.slug, disabled: remote.disabled }),
       ...(here && { scenario: { ...here, files: here.files ?? null, prFiles: here.prFiles ?? null }, excludedWorkflows }),
-      ...result, errors: repo.errors, pricesCheckedOn: PRICES_CHECKED_ON,
+      ...result, errors: repo.errors, cost: basis('estimated'), pricesCheckedOn: PRICE_LIST.version,
     }, null, 2));
     return;
   }
@@ -204,10 +210,11 @@ async function runScan(name?: string, next = true): Promise<void> {
   const where = remote ? 'in a clone, ' : '';
   if (next && result.findings.some((f) => f.fixable)) print(`Next: ${where}${bold(`${SELF} fix`)} shows a repair, and ${bold(`${SELF} arm`)} stops runaway pushes.`);
   else if (next) print(`Next: ${where}${bold(`${SELF} arm`)} stops runaway pushes.`);
-  if (asPrivate) print(dim(`This repository is public, so standard runners are free. The dollars show what a private one would pay (prices checked ${PRICES_CHECKED_ON}).`));
+  if (asPrivate) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
+  print(dim(sourceNote('estimated')));
   if (remote) return;
   if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "${SELF} report" once to use your real run times.`));
-  if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
+  if (!publicRepo) print(dim('The prices are for a private repository. For a public one, add --public.'));
 }
 
 function planFixes(repo: Repo): FileFix[] {
@@ -367,6 +374,9 @@ function runStatus(): void {
   ]);
   print(table(rows));
   print(`\nTotal: ${bold(usd(recent.reduce((s, e) => s + e.usd, 0)))} of ${usd(limits.usdPerDay)}, estimated.`);
+  // A push checked before price lists had versions names none, and counts as older too.
+  const older = recent.filter((e) => e.prices !== PRICE_LIST.version).length;
+  if (older) print(dim(`${older} of these pushes ${older === 1 ? 'was' : 'were'} estimated with an earlier price list.`));
 }
 
 async function runReset(): Promise<void> {
@@ -385,6 +395,7 @@ function client(): { gh: GitHub; slug: string } {
 }
 
 async function runReport(): Promise<void> {
+  if (opt.json && opt.csv) throw new UserError('choose --json or --csv, not both');
   const { gh, slug } = client();
   const days = number('days', 7);
   const now = Date.now();
@@ -393,15 +404,19 @@ async function runReport(): Promise<void> {
   // Public repositories are not billed, so show what the same runs would cost in a private one.
   const r = buildReport(history, false, now);
   if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history));
+  if (opt.csv) {
+    process.stdout.write(reportCsv(jobCosts(history, false, now), slug));
+    return;
+  }
   if (opt.json) {
-    print(JSON.stringify({ repository: slug, days, publicRepo, ...r }, null, 2));
+    print(JSON.stringify({ repository: slug, days, publicRepo, cost: basis('measured'), ...r }, null, 2));
     return;
   }
   if (r.runs === 0) {
     print(`No runs in ${slug} in the last ${count(days, 'day')}.`);
     return;
   }
-  print(`\n${bold(slug)}, last ${count(days, 'day')}: ${count(r.runs, 'run')}, ${count(r.total.minutes, 'minute')}, ${bold(usd(r.total.usd))}`);
+  print(`\n${bold(slug)}, last ${count(days, 'day')}: ${count(r.runs, 'run')}, ${count(r.total.minutes, 'minute')}, ${bold(usd(r.total.usd))} measured`);
   if (publicRepo) print(dim('This repository is public, so standard runners are free. The dollars show what a private one would pay.'));
   if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold(`${SELF} fix`)} stops that.`);
   const section = (title: string, lines: Line[]): void => {
@@ -412,7 +427,92 @@ async function runReport(): Promise<void> {
   section('By workflow', r.workflows);
   section('By who started it', r.actors);
   if (history.length >= 1000) print(yellow('\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days.'));
-  print(dim(`\nWorked out from job times and prices checked ${PRICES_CHECKED_ON}. GitHub's invoice has the final word.`));
+  print(dim(`\n${sourceNote('measured')}`));
+  print(dim(`GitHub's invoice has the final word: "${SELF} reconcile" compares the two.`));
+}
+
+/** The months of the billing report that the period touches. A refusal says who may read it, and with what. */
+async function invoicedUsage(gh: GitHub, account: Account, period: Period): Promise<{ rows: UsageRow[]; unreadable: number }> {
+  const rows: UsageRow[] = [];
+  let unreadable = 0;
+  for (const { year, month } of monthsOf(period)) {
+    let body: unknown;
+    try {
+      body = await gh.billingUsage(account, year, month);
+    } catch (e) {
+      if (!(e instanceof GitHubError) || (e.kind !== 'forbidden' && e.kind !== 'not-found')) throw e;
+      const who = account.organization ? `an owner or billing manager of ${account.login}` : account.login;
+      const scope = e.scopes?.split(',')[0]?.trim();
+      const how = scope ? ` GitHub accepts a token with the "${scope}" scope. With the gh CLI: gh auth refresh -h github.com -s ${scope}` : '';
+      throw new UserError(
+        `GitHub would not show the billing usage of ${account.login} (it answered ${e.status}). It shows it only to ${who}, with a classic token: fine-grained tokens don't work here.${how}`,
+      );
+    }
+    const part = readUsage(body);
+    rows.push(...part.rows);
+    unreadable += part.unreadable;
+  }
+  return { rows, unreadable };
+}
+
+async function runReconcile(): Promise<void> {
+  const { gh, slug } = client();
+  const days = number('days', 7);
+  if (!Number.isInteger(days) || days < 1 || days > MAX_RECONCILE_DAYS) {
+    throw new UserError(`--days should be a whole number from 1 to ${MAX_RECONCILE_DAYS} for reconcile`);
+  }
+  const period = lastFullDays(days, Date.now());
+  const { publicRepo, owner } = await gh.repository();
+  // The report first: without it there is nothing to compare, and it costs one request where the history costs many.
+  const usage = await invoicedUsage(gh, owner, period);
+  const runsFrom = new Date(period.since - LONGEST_JOB_MS);
+  const history = await fetchHistory(gh, runsFrom);
+  const r = reconcile(history, usage, { repository: slug, account: owner, period, publicRepo });
+  const from = period.days[0]!;
+  const to = period.days.at(-1)!;
+  const cut = history.length >= 1000;
+  if (opt.json) {
+    const sources = { measured: basis('measured'), invoiced: basis('invoiced') };
+    print(JSON.stringify({ ...r, from, to, publicRepo, runsFrom: runsFrom.toISOString(), historyCut: cut, sources }, null, 2));
+    return;
+  }
+
+  print(`\n${bold(slug)}, ${from} to ${to}, in UTC days`);
+  const footer = (): void => {
+    print(`All Actions minutes of ${owner.login} in these days: ${usd(r.accountMinutes.gross)} at list price, ${usd(r.accountMinutes.net)} charged.`);
+    if (r.unreadable) print(yellow(`GitHub's report had ${count(r.unreadable, 'row')} that pushfuse could not read, left out of the totals. Please open an issue.`));
+  };
+  if (!r.byRepository) {
+    print(yellow(`GitHub's billing report for ${owner.login} names no repository, so none of it can be matched to ${slug}.`));
+    footer();
+    return;
+  }
+  const spent = (minutes: number, dollars: number): string => `${minutes} min  ${usd(dollars)}`;
+  print(table([
+    ['', 'Measured', 'Invoiced', 'Charged'],
+    ...r.days.map((d) => [d.day, spent(d.measured.minutes, d.measured.usd), spent(d.invoiced.minutes, d.invoiced.gross), usd(d.invoiced.net)]),
+    ['Total', spent(r.total.measured.minutes, r.total.measured.usd), spent(r.total.invoiced.minutes, r.total.invoiced.gross), usd(r.total.invoiced.net)],
+  ]));
+  print();
+
+  const { measured, invoiced } = r.total;
+  const cents = (n: number): number => Math.round(n * 100);
+  const gap = invoiced.gross - measured.usd;
+  if (cents(invoiced.gross) === cents(measured.usd)) print('The run history and the invoice agree.');
+  else if (invoiced.minutes === measured.minutes) {
+    print(`The minutes agree, so the ${usd(Math.abs(gap))} between them is in the price per minute, from the price list of ${PRICE_LIST.version}.`);
+  } else if (gap > 0) {
+    const before = `${runsFrom.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+    const missing = [`runs created before ${before}`, 'runs deleted since', ...(cut ? ['runs past the 1,000 that GitHub lists'] : [])];
+    const list = `${missing.slice(0, -1).join(', ')} or ${missing.at(-1)}`;
+    print(`GitHub invoiced ${usd(gap)} more than the run history shows. The history has no ${list}.`);
+  } else print(`The run history shows ${usd(-gap)} more than GitHub invoiced.`);
+  if (r.guessed.length) print(`Priced as a guess, because they are not on GitHub's price list: ${r.guessed.join('; ')}.`);
+  if (r.other.gross > 0) print(`Storage and other Actions usage of ${slug}, which job times can't show: ${usd(r.other.gross)} at list price, ${usd(r.other.net)} charged.`);
+  footer();
+
+  print(dim(`\n${sourceNote('measured')} A job counts on the UTC day it finished.`));
+  print(dim(`${sourceNote('invoiced')} "Invoiced" is at list price, "Charged" after the usage your plan includes.`));
 }
 
 async function runStop(): Promise<void> {
@@ -449,6 +549,7 @@ const commands: Record<string, () => void | Promise<void>> = {
   status: runStatus,
   reset: runReset,
   report: runReport,
+  reconcile: runReconcile,
   stop: runStop,
   'pre-push': runPrePush,
 };

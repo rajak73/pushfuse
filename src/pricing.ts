@@ -1,8 +1,10 @@
 /**
- * GitHub-hosted runner prices in USD per minute.
- * Source: https://docs.github.com/en/billing/reference/actions-runner-pricing
+ * The price list every dollar figure is worked out with: GitHub-hosted runner prices in USD per minute, as
+ * https://docs.github.com/en/billing/reference/actions-runner-pricing gave them on the day in `version`.
+ * Any change to a price below needs a new version, and every cost that pushfuse stores or prints names the
+ * version it used.
  */
-export const PRICES_CHECKED_ON = '2026-12-30';
+export const PRICE_LIST = { version: '2026-12-30' } as const;
 
 const LINUX_X64: Record<number, number> = { 1: 0.002, 2: 0.006, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 const LINUX_ARM: Record<number, number> = { 2: 0.005, 4: 0.008, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };

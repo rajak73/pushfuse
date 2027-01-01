@@ -18,10 +18,13 @@ export interface PushEntry {
   /** The full ref, which tells two tags on one commit apart. */
   ref: string;
   sha: string;
+  /** Estimated, with the price list in `prices`. */
   usd: number;
   jobs: number;
   /** "claude-code", "cursor" and so on, or "person". */
   by: string;
+  /** The version of the price list `usd` was worked out with. Missing in pushes checked before there were versions. */
+  prices?: string;
 }
 export type Entry = PushEntry | { type: 'reset'; at: number };
 

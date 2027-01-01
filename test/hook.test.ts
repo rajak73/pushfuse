@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import { parseConfig } from '../src/config.ts';
 import { parseRefs } from '../src/hook.ts';
+import { PRICE_LIST } from '../src/pricing.ts';
 import { cleanEnv, cli, gitRepo, run } from './helpers.ts';
 
 const WORKFLOW = `on: { push: { paths-ignore: ['docs/**'] } }
@@ -60,6 +61,24 @@ test('stops on dollars, for the branch and for the repository', async (t) => {
   assert.equal((await repo.commitAndPush()).code, 0);
   repo.git('switch', '-q', '-c', 'feature/y');
   assert.match((await repo.commitAndPush()).err, /this repository would reach \$0\.06/);
+});
+
+test('says its dollars are estimated, and stores the price list it used', async (t) => {
+  const { work, commitAndPush } = await armed(t, 'limits: { pushes-per-hour: 1 }');
+  assert.match((await commitAndPush()).err, /about \$0\.03\. Last 24 hours: \$0\.03 of \$[\d.,]+, estimated\./);
+  const ledger = join(work, '.git', 'pushfuse', 'ledger.jsonl');
+  const [entry] = readFileSync(ledger, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(entry.prices, PRICE_LIST.version);
+  assert.doesNotMatch((await cli(['status'], work)).out, /earlier price list/);
+
+  const blown = await commitAndPush();
+  assert.notEqual(blown.code, 0);
+  assert.match(blown.err, /about \$0\.03\.\nDollars are estimated: the jobs the workflow files start, at GitHub's list prices of /);
+
+  // A push checked before price lists had versions.
+  appendFileSync(ledger, `${JSON.stringify({ ...entry, sha: 'old', prices: undefined })}\n`);
+  const status = await cli(['status'], work);
+  assert.match(status.out, /estimated\.\n1 of these pushes was estimated with an earlier price list\.\n$/);
 });
 
 test('agents in separate worktrees share one budget', async (t) => {

@@ -2,7 +2,7 @@
 /** The page in docs/check. It runs `pushfuse scan` in the browser. */
 import { worstCost } from './estimate.ts';
 import { usd } from './limits.ts';
-import { PRICES_CHECKED_ON } from './pricing.ts';
+import { PRICE_LIST } from './pricing.ts';
 import { RemoteError, fetchRepo, readSlug } from './remote.ts';
 import { type Finding, type ScanResult, countJobs, scan } from './scan.ts';
 import { type Repo, parseRepo } from './workflow.ts';
@@ -196,5 +196,5 @@ function fromAddress(): void {
   }
 }
 addEventListener('popstate', fromAddress);
-byId('prices').textContent = PRICES_CHECKED_ON;
+byId('prices').textContent = PRICE_LIST.version;
 fromAddress();

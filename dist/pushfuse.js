@@ -1004,14 +1004,14 @@ var require_foldFlowLines = __commonJS({
     var FOLD_FLOW = "flow";
     var FOLD_BLOCK = "block";
     var FOLD_QUOTED = "quoted";
-    function foldFlowLines(text, indent, mode = "flow", { indentAtStart, lineWidth = 80, minContentWidth = 20, onFold, onOverflow } = {}) {
+    function foldFlowLines(text2, indent, mode = "flow", { indentAtStart, lineWidth = 80, minContentWidth = 20, onFold, onOverflow } = {}) {
       if (!lineWidth || lineWidth < 0)
-        return text;
+        return text2;
       if (lineWidth < minContentWidth)
         minContentWidth = 0;
       const endStep = Math.max(1 + minContentWidth, 1 + lineWidth - indent.length);
-      if (text.length <= endStep)
-        return text;
+      if (text2.length <= endStep)
+        return text2;
       const folds = [];
       const escapedFolds = {};
       let end = lineWidth - indent.length;
@@ -1028,14 +1028,14 @@ var require_foldFlowLines = __commonJS({
       let escStart = -1;
       let escEnd = -1;
       if (mode === FOLD_BLOCK) {
-        i = consumeMoreIndentedLines(text, i, indent.length);
+        i = consumeMoreIndentedLines(text2, i, indent.length);
         if (i !== -1)
           end = i + endStep;
       }
-      for (let ch; ch = text[i += 1]; ) {
+      for (let ch; ch = text2[i += 1]; ) {
         if (mode === FOLD_QUOTED && ch === "\\") {
           escStart = i;
-          switch (text[i + 1]) {
+          switch (text2[i + 1]) {
             case "x":
               i += 3;
               break;
@@ -1052,12 +1052,12 @@ var require_foldFlowLines = __commonJS({
         }
         if (ch === "\n") {
           if (mode === FOLD_BLOCK)
-            i = consumeMoreIndentedLines(text, i, indent.length);
+            i = consumeMoreIndentedLines(text2, i, indent.length);
           end = i + indent.length + endStep;
           split = void 0;
         } else {
           if (ch === " " && prev && prev !== " " && prev !== "\n" && prev !== "	") {
-            const next = text[i + 1];
+            const next = text2[i + 1];
             if (next && next !== " " && next !== "\n" && next !== "	")
               split = i;
           }
@@ -1069,12 +1069,12 @@ var require_foldFlowLines = __commonJS({
             } else if (mode === FOLD_QUOTED) {
               while (prev === " " || prev === "	") {
                 prev = ch;
-                ch = text[i += 1];
+                ch = text2[i += 1];
                 overflow = true;
               }
               const j = i > escEnd + 1 ? i - 2 : escStart - 1;
               if (escapedFolds[j])
-                return text;
+                return text2;
               folds.push(j);
               escapedFolds[j] = true;
               end = j + endStep;
@@ -1089,39 +1089,39 @@ var require_foldFlowLines = __commonJS({
       if (overflow && onOverflow)
         onOverflow();
       if (folds.length === 0)
-        return text;
+        return text2;
       if (onFold)
         onFold();
-      let res = text.slice(0, folds[0]);
+      let res = text2.slice(0, folds[0]);
       for (let i2 = 0; i2 < folds.length; ++i2) {
         const fold = folds[i2];
-        const end2 = folds[i2 + 1] || text.length;
+        const end2 = folds[i2 + 1] || text2.length;
         if (fold === 0)
           res = `
-${indent}${text.slice(0, end2)}`;
+${indent}${text2.slice(0, end2)}`;
         else {
           if (mode === FOLD_QUOTED && escapedFolds[fold])
-            res += `${text[fold]}\\`;
+            res += `${text2[fold]}\\`;
           res += `
-${indent}${text.slice(fold + 1, end2)}`;
+${indent}${text2.slice(fold + 1, end2)}`;
         }
       }
       return res;
     }
-    function consumeMoreIndentedLines(text, i, indent) {
+    function consumeMoreIndentedLines(text2, i, indent) {
       let end = i;
       let start = i + 1;
-      let ch = text[start];
+      let ch = text2[start];
       while (ch === " " || ch === "	") {
         if (i < start + indent) {
-          ch = text[++i];
+          ch = text2[++i];
         } else {
           do {
-            ch = text[++i];
+            ch = text2[++i];
           } while (ch && ch !== "\n");
           end = i;
           start = i + 1;
-          ch = text[start];
+          ch = text2[start];
         }
       }
       return end;
@@ -7389,8 +7389,8 @@ var ConfigError = class extends Error {
 };
 var KEYS = ["limits", "assume-minutes", "only-agents", "public-repo"];
 var LIMIT_KEYS = ["pushes-per-hour", "usd-per-branch-per-day", "usd-per-day"];
-function parseConfig(text) {
-  const raw = (0, import_yaml.parse)(text) ?? {};
+function parseConfig(text2) {
+  const raw = (0, import_yaml.parse)(text2) ?? {};
   if (typeof raw !== "object" || Array.isArray(raw)) throw new ConfigError(`${CONFIG_FILE} should be a list of settings`);
   const top = raw;
   const limits = top.limits ?? {};
@@ -7423,17 +7423,17 @@ function parseConfig(text) {
   };
 }
 function loadConfig(root) {
-  let text;
+  let text2;
   try {
-    text = readFileSync(join(root, CONFIG_FILE), "utf8");
+    text2 = readFileSync(join(root, CONFIG_FILE), "utf8");
   } catch {
     return DEFAULTS;
   }
-  return parseConfig(text);
+  return parseConfig(text2);
 }
 
 // src/pricing.ts
-var PRICES_CHECKED_ON = "2026-12-30";
+var PRICE_LIST = { version: "2026-12-30" };
 var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
 var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
@@ -7665,9 +7665,9 @@ var Parser = class {
     return UNKNOWN;
   }
 };
-function parseJson(text) {
-  if (typeof text !== "string") return text ?? null;
-  const value = JSON.parse(text);
+function parseJson(text2) {
+  if (typeof text2 !== "string") return text2 ?? null;
+  const value = JSON.parse(text2);
   return value !== null && typeof value === "object" ? new Json(value) : value;
 }
 function evaluate(src, ctx, guess = true) {
@@ -7683,12 +7683,12 @@ function resolve(raw, ctx, guess = true) {
   const whole = /^\s*\$\{\{((?:(?!\}\}).)*)\}\}\s*$/s.exec(raw);
   if (whole) return evaluate(whole[1], ctx, guess);
   let unknown = false;
-  const text = raw.replace(/\$\{\{(.*?)\}\}/gs, (_, inner) => {
+  const text2 = raw.replace(/\$\{\{(.*?)\}\}/gs, (_, inner) => {
     const v = evaluate(inner, ctx, guess);
     if (v === UNKNOWN) unknown = true;
     return String(v === UNKNOWN ? "" : v ?? "");
   });
-  return unknown ? UNKNOWN : text;
+  return unknown ? UNKNOWN : text2;
 }
 function condition(raw, ctx) {
   if (raw === void 0 || raw === null) return true;
@@ -7802,14 +7802,14 @@ function runsPerDay(cron) {
 
 // src/workflow.ts
 var isDict = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-function parseWorkflow(path, text) {
-  const doc = (0, import_yaml2.parse)(text, { logLevel: "silent" });
+function parseWorkflow(path, text2) {
+  const doc = (0, import_yaml2.parse)(text2, { logLevel: "silent" });
   if (!isDict(doc) || !isDict(doc.jobs)) throw new Error("no jobs found");
   const jobs = Object.fromEntries(Object.entries(doc.jobs).filter((e) => isDict(e[1])));
   return {
     path,
     name: typeof doc.name === "string" ? doc.name : path,
-    text,
+    text: text2,
     // YAML 1.1 parsers read a bare `on` as true, so accept that spelling too.
     on: doc.on ?? doc.true,
     jobs,
@@ -7818,9 +7818,9 @@ function parseWorkflow(path, text) {
 }
 function parseRepo(files) {
   const repo = { workflows: [], errors: [] };
-  for (const { path, text } of files) {
+  for (const { path, text: text2 } of files) {
     try {
-      repo.workflows.push(parseWorkflow(path, text));
+      repo.workflows.push(parseWorkflow(path, text2));
     } catch (e) {
       repo.errors.push({ path, message: e.message.split("\n")[0] });
     }
@@ -8081,10 +8081,10 @@ var Layout = class {
   jobsLine = 0;
   jobIndent = 2;
   text;
-  constructor(text) {
-    this.text = text;
-    this.lines = text.split("\n");
-    const root = (0, import_yaml3.parseDocument)(text, { logLevel: "silent" }).contents;
+  constructor(text2) {
+    this.text = text2;
+    this.lines = text2.split("\n");
+    const root = (0, import_yaml3.parseDocument)(text2, { logLevel: "silent" }).contents;
     if (!(0, import_yaml3.isMap)(root) || root.flow) return;
     const jobs = find(root, "jobs");
     if (!jobs?.key.range || !(0, import_yaml3.isMap)(jobs.value) || jobs.value.flow) return;
@@ -8117,11 +8117,11 @@ function applyEdits(wf, edits, undo) {
   for (const e of [...edits].sort((a, b) => b.line - a.line)) {
     out.splice(e.line - 1, e.removed?.length ?? 0, ...e.added.map((l) => crlf ? `${l}\r` : l));
   }
-  const text = out.join("\n");
+  const text2 = out.join("\n");
   const unsafe = () => new UnsafeEditError(`could not edit ${wf.path} safely, so it was left alone`);
   let after;
   try {
-    after = parseWorkflow(wf.path, text);
+    after = parseWorkflow(wf.path, text2);
   } catch {
     throw unsafe();
   }
@@ -8132,7 +8132,7 @@ function applyEdits(wf, edits, undo) {
   if (JSON.stringify([wf.name, wf.on, Object.entries(wf.jobs)]) !== JSON.stringify([after.name, after.on, undone])) {
     throw unsafe();
   }
-  return text;
+  return text2;
 }
 var without = (job, key) => Object.fromEntries(Object.entries(job).filter(([k]) => k !== key));
 
@@ -8146,12 +8146,12 @@ function timeoutFor(wf, id, durations, fallback) {
   return seen ? Math.min(360, Math.max(10, Math.ceil(seen.longest * 2 / 5) * 5)) : fallback;
 }
 function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
-  const { text, path } = wf;
-  const layout = new Layout(text);
+  const { text: text2, path } = wf;
+  const layout = new Layout(text2);
   const edits = [];
   const notes = [];
-  const none = { path, text, edits: [], notes };
-  if (!layout.jobsLine) return none;
+  const none2 = { path, text: text2, edits: [], notes };
+  if (!layout.jobsLine) return none2;
   const events = normaliseOn(wf.on);
   const types = events.pull_request?.types;
   const otherTypes = Array.isArray(types) && types.some((t) => !PUSH_TYPES.includes(String(t)));
@@ -8188,7 +8188,7 @@ function fixWorkflow(wf, durations = {}, fallbackTimeout = 30) {
       why: `job "${id}" could run for 6 hours`
     });
   }
-  if (edits.length === 0) return none;
+  if (edits.length === 0) return none2;
   const fixed = applyEdits(
     wf,
     edits,
@@ -8255,11 +8255,14 @@ var GitHubError = class extends Error {
   kind;
   /** When GitHub said to try again, in milliseconds since 1970. */
   retryAt;
-  constructor(status, message, kind = kindOf(status), retryAt) {
+  /** The token scopes GitHub says it accepts for this request, when it refused one. */
+  scopes;
+  constructor(status, message, more = {}) {
     super(message);
     this.status = status;
-    this.kind = kind;
-    this.retryAt = retryAt;
+    this.kind = more.kind ?? kindOf(status);
+    this.retryAt = more.retryAt;
+    this.scopes = more.scopes;
   }
 };
 var kindOf = (status) => status === 401 || status === 403 ? "forbidden" : status === 404 ? "not-found" : status === 429 ? "rate-limited" : "unavailable";
@@ -8311,13 +8314,15 @@ var GitHub = class {
   /**
    * One request, tried a second time after a server error, a dropped connection or a short secondary rate limit.
    * Anything else that is not a success throws a GitHubError that says what kind of failure it was.
+   * `path` is below this repository, or below the API root when `root` is set.
    */
   async request(path, init = {}) {
-    const where = `${this.slug}${path.split("?")[0]}`;
+    const route = init.root ? path : `/repos/${this.slug}${path}`;
+    const where = (init.root ? path.slice(1) : `${this.slug}${path}`).replace(/\?.*/, "");
     for (let attempt = 1; ; attempt++) {
       let res;
       try {
-        res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
+        res = await fetch(`${this.base}${route}`, {
           method: init.method ?? "GET",
           headers: {
             accept: init.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
@@ -8333,11 +8338,11 @@ var GitHub = class {
           continue;
         }
         const why = e.name === "TimeoutError" ? `no answer in ${TIMEOUT / 1e3} seconds` : e.message;
-        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, "unavailable");
+        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, { kind: "unavailable" });
       }
       this.track(res.headers);
       if (res.ok) return res;
-      const { error, retryIn } = await this.failure(res, where);
+      const { error, retryIn } = await this.failure(res, where, !init.root);
       if (attempt === 1 && retryIn !== void 0) {
         await sleep(retryIn);
         continue;
@@ -8352,7 +8357,7 @@ var GitHub = class {
     if (reset !== void 0) this.reset = reset * 1e3;
   }
   /** Tell a used-up rate limit from a missing permission. GitHub answers 403 or 429 for both. */
-  async failure(res, where) {
+  async failure(res, where, inRepo) {
     const { status } = res;
     let message = "";
     if (status === 403 || status === 429) message = await messageOf(res);
@@ -8366,22 +8371,38 @@ var GitHub = class {
       const retryAt = retryAfter !== void 0 ? now + retryAfter * 1e3 : primary ? this.reset : now + SECONDARY_WAIT;
       const until = retryAt === void 0 ? "" : ` until ${clock(retryAt)}`;
       const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
-      const error = new GitHubError(status, `${prefix}: ${what}`, "rate-limited", retryAt);
+      const error = new GitHubError(status, `${prefix}: ${what}`, { kind: "rate-limited", retryAt });
       const wait = secondary && retryAfter !== void 0 ? retryAfter * 1e3 : void 0;
       return { error, retryIn: wait !== void 0 && wait <= MAX_RETRY_WAIT ? wait : void 0 };
     }
-    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`) };
+    const scopes = res.headers.get("x-accepted-oauth-scopes")?.trim() || void 0;
+    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`, { scopes }) };
     if (status === 403 || status === 404) {
       const said = message ? `: ${message.replace(/\.?$/, ".")}` : ".";
-      return { error: new GitHubError(status, `${prefix}${said} Check that the token can read this repository.`) };
+      const hint = inRepo ? " Check that the token can read this repository." : "";
+      return { error: new GitHubError(status, `${prefix}${said}${hint}`, { scopes }) };
     }
     return { error: new GitHubError(status, prefix), retryIn: status >= 500 ? RETRY_DELAY : void 0 };
   }
-  async json(path) {
-    return (await this.request(path)).json();
+  async json(path, root = false) {
+    return (await this.request(path, { root })).json();
+  }
+  /** Who owns the repository, which is the account GitHub bills, and whether it is public. */
+  async repository() {
+    const repo = await this.json("");
+    const login = repo.owner?.login ?? this.slug.split("/")[0];
+    return { publicRepo: !repo.private, owner: { login, organization: repo.owner?.type === "Organization" } };
   }
   async isPublic() {
-    return !(await this.json("")).private;
+    return (await this.repository()).publicRepo;
+  }
+  /**
+   * GitHub's billing usage report for one month of an account: a row for each day, product, SKU and repository.
+   * Only an owner or billing manager may read it, with a classic token. The rows are returned as GitHub sent them.
+   */
+  async billingUsage(account, year, month) {
+    const kind = account.organization ? "organizations" : "users";
+    return this.json(`/${kind}/${encodeURIComponent(account.login)}/settings/billing/usage?year=${year}&month=${month}`, true);
   }
   /** Newest first. GitHub returns at most 1,000 runs for one search. */
   async runsSince(since, filter = {}) {
@@ -8527,18 +8548,18 @@ function waitForFuse(layout, map, job) {
   return { line: at.line, removed: [old], added: [old.replace(EMPTY_NEEDS, `$1${JOB}`)] };
 }
 function guardWorkflow(wf) {
-  const { path, text } = wf;
+  const { path, text: text2 } = wf;
   const notes = [];
-  const none = { path, text, edits: [], notes };
-  if (!startsOnBranches(wf.on) || usesPushfuse(wf)) return none;
+  const none2 = { path, text: text2, edits: [], notes };
+  if (!startsOnBranches(wf.on) || usesPushfuse(wf)) return none2;
   if (normaliseOn(wf.on).workflow_call !== void 0) {
     notes.push("other workflows call this one, so put the fuse in the callers");
-    return none;
+    return none2;
   }
-  const layout = new Layout(text);
+  const layout = new Layout(text2);
   if (!layout.jobsLine || JOB in wf.jobs) {
     notes.push(layout.jobsLine ? `it already has a job named "${JOB}", so add pushfuse by hand` : "it is written on one line, so add pushfuse by hand");
-    return none;
+    return none2;
   }
   const edits = [];
   const waiting = /* @__PURE__ */ new Set();
@@ -8557,7 +8578,7 @@ function guardWorkflow(wf) {
     waiting.add(id);
     edits.push({ ...edit, why: `job "${id}" waits for the fuse` });
   }
-  if (edits.length === 0) return none;
+  if (edits.length === 0) return none2;
   const outer = " ".repeat(layout.jobIndent);
   const inner = [
     `${JOB}:`,
@@ -8608,13 +8629,13 @@ var Ledger = class {
     this.staleLock = options.staleLockMs ?? STALE_LOCK;
   }
   read() {
-    let text;
+    let text2;
     try {
-      text = readFileSync2(join2(this.dir, "ledger.jsonl"), "utf8");
+      text2 = readFileSync2(join2(this.dir, "ledger.jsonl"), "utf8");
     } catch {
       return [];
     }
-    return text.split("\n").flatMap((line) => {
+    return text2.split("\n").flatMap((line) => {
       try {
         return line ? [JSON.parse(line)] : [];
       } catch {
@@ -8744,6 +8765,18 @@ function loadRepo(root) {
   return parseRepo(names.map((name2) => ({ path: `.github/workflows/${name2}`, text: readFileSync3(join3(root, ".github", "workflows", name2), "utf8") })));
 }
 
+// src/sources.ts
+var basis = (source) => source === "invoiced" ? { source } : { source, prices: PRICE_LIST.version };
+var HOW = {
+  estimated: "the jobs the workflow files start",
+  measured: "how long the jobs GitHub ran took",
+  invoiced: "GitHub's billing usage report"
+};
+function sourceNote(source) {
+  if (source === "invoiced") return `Invoiced dollars come from ${HOW.invoiced}.`;
+  return `Dollars are ${source}: ${HOW[source]}, at GitHub's list prices of ${PRICE_LIST.version}, before the usage your plan includes.`;
+}
+
 // src/hook.ts
 var MARK = "# installed by pushfuse";
 var ZERO = /^0+$/;
@@ -8823,7 +8856,7 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
   const durations = ledger2.durations();
   const cost = { publicRepo: config.publicRepo, assumeMinutes: config.assumeMinutes, durations };
   const planned = refs.map((ref) => {
-    const entry = { type: "push", at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? "person" };
+    const entry = { type: "push", at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? "person", prices: PRICE_LIST.version };
     if (SKIP_CI.test(tryGit(cwd2, "log", "-1", "--format=%B", ref.localSha) ?? "")) return { ...entry, usd: 0, jobs: 0 };
     const scenario = pushScenario(cwd2, remote, base, {
       branch: ref.branch,
@@ -8855,7 +8888,7 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
     for (const p of counted) ledger2.append(p);
     const jobs = planned.reduce((s, p) => s + p.jobs, 0);
     const price = planned.reduce((s, p) => s + p.usd, 0);
-    const message = jobs === 0 ? "pushfuse: this push starts no CI jobs." : `pushfuse: this push starts ${jobs} CI job${jobs === 1 ? "" : "s"}, about ${usd(price)}. Last 24 hours: ${usd(repoUsd)} of ${usd(config.limits.usdPerDay)}.`;
+    const message = jobs === 0 ? "pushfuse: this push starts no CI jobs." : `pushfuse: this push starts ${jobs} CI job${jobs === 1 ? "" : "s"}, about ${usd(price)}. Last 24 hours: ${usd(repoUsd)} of ${usd(config.limits.usdPerDay)}, estimated.`;
     return { allowed: true, message };
   });
 }
@@ -8863,6 +8896,7 @@ function blownMessage(p, reason, agent) {
   return [
     `pushfuse: push to "${p.ref.replace(/^refs\/(heads|tags)\//, "")}" stopped, because ${reason}.`,
     `This push would start ${p.jobs} CI job${p.jobs === 1 ? "" : "s"}, about ${usd(p.usd)}.`,
+    sourceNote("estimated"),
     "",
     "What to do instead:",
     "  1. Keep committing locally. Nothing is lost.",
@@ -8871,11 +8905,109 @@ function blownMessage(p, reason, agent) {
   ].join("\n");
 }
 
+// src/reconcile.ts
+var DAY2 = 864e5;
+var MAX_RECONCILE_DAYS = 31;
+var LONGEST_JOB_MS = 6 * 36e5;
+var dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+function lastFullDays(count2, now) {
+  const today = Math.floor(now / DAY2) * DAY2;
+  return { days: Array.from({ length: count2 }, (_, i) => dayOf(today - (count2 - i) * DAY2)), since: today - count2 * DAY2 };
+}
+function monthsOf(period) {
+  const months = new Set(period.days.map((d) => d.slice(0, 7)));
+  return [...months].map((m) => ({ year: Number(m.slice(0, 4)), month: Number(m.slice(5, 7)) }));
+}
+var isText = (v) => typeof v === "string";
+var isAmount = (v) => typeof v === "number" && Number.isFinite(v);
+function readUsage(body) {
+  const items = body?.usageItems;
+  if (!Array.isArray(items)) throw new Error("GitHub's billing report has no usageItems list, so pushfuse cannot read it");
+  const rows = [];
+  let unreadable = 0;
+  for (const item of items) {
+    const { date, product, sku, quantity, unitType, grossAmount, netAmount, repositoryName } = item ?? {};
+    const day = isText(date) ? /^\d{4}-\d{2}-\d{2}/.exec(date)?.[0] : void 0;
+    const ok = day && isText(product) && isText(sku) && isText(unitType) && isAmount(quantity) && isAmount(grossAmount) && isAmount(netAmount);
+    if (!ok || repositoryName !== void 0 && repositoryName !== null && !isText(repositoryName)) {
+      unreadable++;
+      continue;
+    }
+    rows.push({ day, product, sku, quantity, unitType, gross: grossAmount, net: netAmount, repository: repositoryName ?? "" });
+  }
+  return { rows, unreadable };
+}
+var none = () => ({ minutes: 0, gross: 0, net: 0 });
+var isActions = (r) => r.product.toLowerCase() === "actions";
+var isMinutes = (r) => /minute/i.test(r.unitType);
+function reconcile(history2, usage, o) {
+  const lines = new Map(o.period.days.map((day) => [day, { day, measured: { minutes: 0, usd: 0 }, invoiced: none() }]));
+  const guessed = /* @__PURE__ */ new Set();
+  for (const { jobs } of history2) {
+    for (const job of jobs) {
+      if (!job.completed_at) continue;
+      const finished = Date.parse(job.completed_at);
+      const line = lines.get(dayOf(finished));
+      if (!line) continue;
+      const bill = billJob(job, o.publicRepo, finished);
+      line.measured.minutes += bill.minutes;
+      line.measured.usd += bill.usd;
+      if (bill.minutes > 0 && priceRunner(job.labels).guessed) guessed.add(job.labels.join(", "));
+    }
+  }
+  const slug = o.repository.toLowerCase();
+  const name2 = slug.split("/")[1];
+  const mine = (r) => {
+    const n = r.repository.toLowerCase();
+    return n === slug || n === name2;
+  };
+  const other = { gross: 0, net: 0 };
+  const accountMinutes = none();
+  const actions = usage.rows.filter((r) => isActions(r) && lines.has(r.day));
+  for (const r of actions) {
+    if (isMinutes(r)) {
+      accountMinutes.minutes += r.quantity;
+      accountMinutes.gross += r.gross;
+      accountMinutes.net += r.net;
+    }
+    if (!mine(r)) continue;
+    if (!isMinutes(r)) {
+      other.gross += r.gross;
+      other.net += r.net;
+      continue;
+    }
+    const { invoiced } = lines.get(r.day);
+    invoiced.minutes += r.quantity;
+    invoiced.gross += r.gross;
+    invoiced.net += r.net;
+  }
+  const days = [...lines.values()];
+  const total2 = { measured: { minutes: 0, usd: 0 }, invoiced: none() };
+  for (const { measured, invoiced } of days) {
+    total2.measured.minutes += measured.minutes;
+    total2.measured.usd += measured.usd;
+    total2.invoiced.minutes += invoiced.minutes;
+    total2.invoiced.gross += invoiced.gross;
+    total2.invoiced.net += invoiced.net;
+  }
+  return {
+    repository: o.repository,
+    account: o.account,
+    days,
+    total: total2,
+    other,
+    accountMinutes,
+    byRepository: usage.rows.some((r) => isActions(r) && r.repository !== ""),
+    unreadable: usage.unreadable,
+    guessed: [...guessed].sort()
+  };
+}
+
 // src/remote.ts
 var RemoteError = class extends Error {
 };
-function readSlug(text) {
-  const path = text.trim().replace(/^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/|git@github\.com:)/i, "");
+function readSlug(text2) {
+  const path = text2.trim().replace(/^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/|git@github\.com:)/i, "");
   const slug = path.split(/[?#]/)[0].split("/").slice(0, 2).join("/").replace(/\.git$/, "");
   return /^[\w-]+\/[\w.-]+$/.test(slug) ? slug : void 0;
 }
@@ -8931,8 +9063,8 @@ async function fetchCalled(repo, o) {
   const read = async (uses) => {
     const [, slug, path, ref] = /^([\w-]+\/[\w.-]+)\/(\.github\/workflows\/[^/@]+)@(.+)$/.exec(uses) ?? [];
     try {
-      const text = slug && await fetchFile(slug, path, ref, o);
-      return text ? parseWorkflow(uses, text) : void 0;
+      const text2 = slug && await fetchFile(slug, path, ref, o);
+      return text2 ? parseWorkflow(uses, text2) : void 0;
     } catch {
       return void 0;
     }
@@ -8956,14 +9088,7 @@ async function fetchHistory(gh, since, maxRuns = 1e3) {
   return mapLimit(runs, 10, async (run) => ({ run, jobs: await gh.jobs(run.id) }));
 }
 var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ?? ""}`;
-function buildReport(history2, publicRepo, now) {
-  const total2 = { minutes: 0, usd: 0 };
-  const outdated = { minutes: 0, usd: 0 };
-  const groups = { branches: /* @__PURE__ */ new Map(), workflows: /* @__PURE__ */ new Map(), actors: /* @__PURE__ */ new Map() };
-  const add = (map, name2, b) => {
-    const line = map.get(name2) ?? { name: name2, runs: 0, minutes: 0, usd: 0 };
-    map.set(name2, { name: name2, runs: line.runs + 1, minutes: line.minutes + b.minutes, usd: line.usd + b.usd });
-  };
+function replacements(history2) {
   const replacedAt = /* @__PURE__ */ new Map();
   const newest = /* @__PURE__ */ new Map();
   for (const { run } of [...history2].sort((a, b) => Date.parse(b.run.created_at) - Date.parse(a.run.created_at))) {
@@ -8974,21 +9099,39 @@ function buildReport(history2, publicRepo, now) {
     if (next !== void 0 && (run.event === "push" || run.event.startsWith("pull_request"))) replacedAt.set(run.id, next);
     newest.set(key, { sha: run.head_sha, at, next });
   }
-  for (const { run, jobs } of history2) {
-    const bill = { minutes: 0, usd: 0 };
-    for (const job of jobs) {
-      const b = billJob(job, publicRepo, now);
-      bill.minutes += b.minutes;
-      bill.usd += b.usd;
+  return replacedAt;
+}
+function jobCosts(history2, publicRepo, now) {
+  const replacedAt = replacements(history2);
+  return history2.flatMap(
+    ({ run, jobs }) => jobs.map((job) => {
+      const bill = billJob(job, publicRepo, now);
       const cut = replacedAt.get(run.id);
-      if (cut === void 0 || b.minutes === 0) continue;
-      const needed = billedMinutes((cut - Date.parse(job.started_at)) / 6e4);
-      const wasted = Math.max(0, b.minutes - needed);
-      outdated.minutes += wasted;
-      outdated.usd += b.usd === 0 ? 0 : wasted * priceRunner(job.labels).usdPerMinute;
-    }
-    total2.minutes += bill.minutes;
-    total2.usd += bill.usd;
+      if (cut === void 0 || bill.minutes === 0) return { run, job, bill, outdated: { minutes: 0, usd: 0 } };
+      const wasted = Math.max(0, bill.minutes - billedMinutes((cut - Date.parse(job.started_at)) / 6e4));
+      return { run, job, bill, outdated: { minutes: wasted, usd: bill.usd === 0 ? 0 : wasted * priceRunner(job.labels).usdPerMinute } };
+    })
+  );
+}
+function buildReport(history2, publicRepo, now) {
+  const total2 = { minutes: 0, usd: 0 };
+  const outdated = { minutes: 0, usd: 0 };
+  const perRun = /* @__PURE__ */ new Map();
+  for (const c of jobCosts(history2, publicRepo, now)) {
+    const bill = perRun.get(c.run.id) ?? { minutes: 0, usd: 0 };
+    perRun.set(c.run.id, { minutes: bill.minutes + c.bill.minutes, usd: bill.usd + c.bill.usd });
+    total2.minutes += c.bill.minutes;
+    total2.usd += c.bill.usd;
+    outdated.minutes += c.outdated.minutes;
+    outdated.usd += c.outdated.usd;
+  }
+  const groups = { branches: /* @__PURE__ */ new Map(), workflows: /* @__PURE__ */ new Map(), actors: /* @__PURE__ */ new Map() };
+  const add = (map, name2, b) => {
+    const line = map.get(name2) ?? { name: name2, runs: 0, minutes: 0, usd: 0 };
+    map.set(name2, { name: name2, runs: line.runs + 1, minutes: line.minutes + b.minutes, usd: line.usd + b.usd });
+  };
+  for (const { run } of history2) {
+    const bill = perRun.get(run.id) ?? { minutes: 0, usd: 0 };
     add(groups.branches, run.head_branch ?? "(none)", bill);
     add(groups.workflows, run.name || run.path, bill);
     add(groups.actors, run.actor?.login ?? "(unknown)", bill);
@@ -9002,6 +9145,56 @@ function buildReport(history2, publicRepo, now) {
     workflows: sorted(groups.workflows),
     actors: sorted(groups.actors)
   };
+}
+var CSV_COLUMNS = [
+  "started_at",
+  "repository",
+  "workflow",
+  "workflow_path",
+  "run_id",
+  "run_attempt",
+  "event",
+  "branch",
+  "head_repository",
+  "actor",
+  "job",
+  "runner",
+  "minutes",
+  "usd",
+  "outdated_minutes",
+  "outdated_usd",
+  "source",
+  "prices"
+];
+function text(value) {
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+var amount = (n) => String(Number(n.toFixed(6)));
+function reportCsv(costs, repository) {
+  const { source, prices = "" } = basis("measured");
+  const rows = costs.filter((c) => c.bill.minutes > 0).map(({ run, job, bill, outdated }) => [
+    text(job.started_at ?? ""),
+    text(repository),
+    text(run.name || run.path),
+    text(run.path),
+    String(run.id),
+    String(run.run_attempt ?? 1),
+    text(run.event),
+    text(run.head_branch ?? ""),
+    text(run.head_repository?.full_name ?? ""),
+    text(run.actor?.login ?? ""),
+    text(job.name),
+    text(job.labels.join(", ")),
+    String(bill.minutes),
+    amount(bill.usd),
+    String(outdated.minutes),
+    amount(outdated.usd),
+    source,
+    prices
+  ].join(","));
+  return `${[CSV_COLUMNS.join(","), ...rows].join("\n")}
+`;
 }
 
 // src/scan.ts
@@ -9085,7 +9278,7 @@ function scan(repo, o) {
 // src/ui.ts
 import { styleText } from "node:util";
 var colour = process.env.FORCE_COLOR ? process.env.FORCE_COLOR !== "0" : !process.env.NO_COLOR && process.stdout.isTTY === true;
-var paint = (style, text) => colour ? styleText(style, text, { validateStream: false }) : text;
+var paint = (style, text2) => colour ? styleText(style, text2, { validateStream: false }) : text2;
 var bold = (s) => paint("bold", s);
 var dim = (s) => paint("dim", s);
 var red = (s) => paint(["bold", "red"], s);
@@ -9101,17 +9294,18 @@ var clip = (s, max) => s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
 // src/cli.ts
 var HELP = `${bold("pushfuse")}: a fuse for your CI bill
 
-  ${bold("init")}     Scan, then fix, guard and arm in one go. Asks before it changes anything.
-  ${bold("scan")}     What one push can cost, and what makes it expensive. Works offline.
-           Add owner/name to look at a repository on GitHub instead of this one.
-  ${bold("fix")}      Add missing time limits and stop outdated runs. Shows the change first.
-  ${bold("arm")}      Install a git hook that stops pushes once a limit is reached.
-  ${bold("guard")}    Put the same limit in front of your jobs on GitHub. Shows the change first.
-  ${bold("disarm")}   Remove the hook.
-  ${bold("status")}   What this clone has pushed in the last 24 hours.
-  ${bold("reset")}    Start the count again after the fuse has blown.
-  ${bold("report")}   Where the minutes really went, from GitHub's run history.
-  ${bold("stop")}     Cancel every run that is queued or running now.
+  ${bold("init")}       Scan, then fix, guard and arm in one go. Asks before it changes anything.
+  ${bold("scan")}       What one push can cost, and what makes it expensive. Works offline.
+             Add owner/name to look at a repository on GitHub instead of this one.
+  ${bold("fix")}        Add missing time limits and stop outdated runs. Shows the change first.
+  ${bold("arm")}        Install a git hook that stops pushes once a limit is reached.
+  ${bold("guard")}      Put the same limit in front of your jobs on GitHub. Shows the change first.
+  ${bold("disarm")}     Remove the hook.
+  ${bold("status")}     What this clone has pushed in the last 24 hours.
+  ${bold("reset")}      Start the count again after the fuse has blown.
+  ${bold("report")}     Where the minutes really went, from GitHub's run history.
+  ${bold("reconcile")}  Compare that, day by day, with what GitHub invoiced. Needs an owner's token.
+  ${bold("stop")}       Cancel every run that is queued or running now.
 
 Options
   --here              scan: use the current branch and committed changes since origin
@@ -9121,11 +9315,13 @@ Options
   --max-usd <n>       scan: exit with 1 when the worst case for one push is higher
   --timeout <n>       fix, init: time limit for jobs we have no history for (default 30)
   --write             fix, guard: change the files. init: do it without asking
-  --repo <owner/name> report, stop: another repository (default: origin)
+  --repo <owner/name> report, reconcile, stop: another repository (default: origin)
   --days <n>          report: how far back to look (default 7)
+                      reconcile: whole days before today (default 7, at most ${MAX_RECONCILE_DAYS})
   --public            scan: price standard runners at $0, as GitHub does for public repositories
   --yes               stop: really cancel. init: do it without asking
-  --json              scan, report: print JSON
+  --json              scan, report, reconcile: print JSON
+  --csv               report: print one line per billed job, for a spreadsheet
 
 Exit codes
   0  done
@@ -9153,6 +9349,7 @@ function parse3() {
         public: { type: "boolean" },
         yes: { type: "boolean" },
         json: { type: "boolean" },
+        csv: { type: "boolean" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" }
       }
@@ -9234,15 +9431,16 @@ async function runScan(name2, next = true) {
       ...here && { scenario: { ...here, files: here.files ?? null, prFiles: here.prFiles ?? null }, excludedWorkflows },
       ...result,
       errors: repo.errors,
-      pricesCheckedOn: PRICES_CHECKED_ON
+      cost: basis("estimated"),
+      pricesCheckedOn: PRICE_LIST.version
     }, null, 2));
     return;
   }
   const { jobs, perPush, agentDay } = result;
   const target = branch === base ? `to ${base}` : `to ${here ? branch : "a branch"} with an open pull request`;
-  const { text, notes } = countJobs(jobs);
+  const { text: text2, notes } = countJobs(jobs);
   print();
-  print(bold(`${remote ? `${remote.slug}: one` : "One"} push ${target} starts ${text}.`));
+  print(bold(`${remote ? `${remote.slug}: one` : "One"} push ${target} starts ${text2}.`));
   if (here) {
     print(dim(`Path filters leave out ${count(excludedWorkflows, "workflow")} for this push.`));
     if (!here.files) notes.push("Push files unknown. Counting all push paths.");
@@ -9273,10 +9471,11 @@ ${bold("What makes it expensive")}`);
   const where = remote ? "in a clone, " : "";
   if (next && result.findings.some((f) => f.fixable)) print(`Next: ${where}${bold(`${SELF} fix`)} shows a repair, and ${bold(`${SELF} arm`)} stops runaway pushes.`);
   else if (next) print(`Next: ${where}${bold(`${SELF} arm`)} stops runaway pushes.`);
-  if (asPrivate) print(dim(`This repository is public, so standard runners are free. The dollars show what a private one would pay (prices checked ${PRICES_CHECKED_ON}).`));
+  if (asPrivate) print(dim("This repository is public, so standard runners are free. The dollars show what a private one would pay."));
+  print(dim(sourceNote("estimated")));
   if (remote) return;
   if (!isMeasured({ durations })) print(dim(`The ${config.assumeMinutes} minutes are a guess. Run "${SELF} report" once to use your real run times.`));
-  if (!publicRepo) print(dim(`Prices are for private repositories (checked ${PRICES_CHECKED_ON}), before your plan's included usage. For a public one, add --public.`));
+  if (!publicRepo) print(dim("The prices are for a private repository. For a public one, add --public."));
 }
 function planFixes(repo) {
   const timeout = number("timeout", 30);
@@ -9422,6 +9621,8 @@ function runStatus() {
   print(table(rows));
   print(`
 Total: ${bold(usd(recent.reduce((s, e) => s + e.usd, 0)))} of ${usd(limits.usdPerDay)}, estimated.`);
+  const older = recent.filter((e) => e.prices !== PRICE_LIST.version).length;
+  if (older) print(dim(`${older} of these pushes ${older === 1 ? "was" : "were"} estimated with an earlier price list.`));
 }
 async function runReset() {
   needGit();
@@ -9437,6 +9638,7 @@ function client() {
   return { slug, gh: new GitHub(slug, findToken(process.env)) };
 }
 async function runReport() {
+  if (opt.json && opt.csv) throw new UserError("choose --json or --csv, not both");
   const { gh, slug } = client();
   const days = number("days", 7);
   const now = Date.now();
@@ -9444,8 +9646,12 @@ async function runReport() {
   const history2 = await fetchHistory(gh, new Date(now - days * 864e5));
   const r = buildReport(history2, false, now);
   if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history2));
+  if (opt.csv) {
+    process.stdout.write(reportCsv(jobCosts(history2, false, now), slug));
+    return;
+  }
   if (opt.json) {
-    print(JSON.stringify({ repository: slug, days, publicRepo, ...r }, null, 2));
+    print(JSON.stringify({ repository: slug, days, publicRepo, cost: basis("measured"), ...r }, null, 2));
     return;
   }
   if (r.runs === 0) {
@@ -9453,7 +9659,7 @@ async function runReport() {
     return;
   }
   print(`
-${bold(slug)}, last ${count(days, "day")}: ${count(r.runs, "run")}, ${count(r.total.minutes, "minute")}, ${bold(usd(r.total.usd))}`);
+${bold(slug)}, last ${count(days, "day")}: ${count(r.runs, "run")}, ${count(r.total.minutes, "minute")}, ${bold(usd(r.total.usd))} measured`);
   if (publicRepo) print(dim("This repository is public, so standard runners are free. The dollars show what a private one would pay."));
   if (r.outdated.minutes) print(`${red(usd(r.outdated.usd))} of that ran after a newer push had already replaced it. ${bold(`${SELF} fix`)} stops that.`);
   const section = (title, lines) => {
@@ -9466,7 +9672,87 @@ ${bold(title)}`);
   section("By who started it", r.actors);
   if (history2.length >= 1e3) print(yellow("\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days."));
   print(dim(`
-Worked out from job times and prices checked ${PRICES_CHECKED_ON}. GitHub's invoice has the final word.`));
+${sourceNote("measured")}`));
+  print(dim(`GitHub's invoice has the final word: "${SELF} reconcile" compares the two.`));
+}
+async function invoicedUsage(gh, account, period) {
+  const rows = [];
+  let unreadable = 0;
+  for (const { year, month } of monthsOf(period)) {
+    let body;
+    try {
+      body = await gh.billingUsage(account, year, month);
+    } catch (e) {
+      if (!(e instanceof GitHubError) || e.kind !== "forbidden" && e.kind !== "not-found") throw e;
+      const who = account.organization ? `an owner or billing manager of ${account.login}` : account.login;
+      const scope = e.scopes?.split(",")[0]?.trim();
+      const how = scope ? ` GitHub accepts a token with the "${scope}" scope. With the gh CLI: gh auth refresh -h github.com -s ${scope}` : "";
+      throw new UserError(
+        `GitHub would not show the billing usage of ${account.login} (it answered ${e.status}). It shows it only to ${who}, with a classic token: fine-grained tokens don't work here.${how}`
+      );
+    }
+    const part = readUsage(body);
+    rows.push(...part.rows);
+    unreadable += part.unreadable;
+  }
+  return { rows, unreadable };
+}
+async function runReconcile() {
+  const { gh, slug } = client();
+  const days = number("days", 7);
+  if (!Number.isInteger(days) || days < 1 || days > MAX_RECONCILE_DAYS) {
+    throw new UserError(`--days should be a whole number from 1 to ${MAX_RECONCILE_DAYS} for reconcile`);
+  }
+  const period = lastFullDays(days, Date.now());
+  const { publicRepo, owner } = await gh.repository();
+  const usage = await invoicedUsage(gh, owner, period);
+  const runsFrom = new Date(period.since - LONGEST_JOB_MS);
+  const history2 = await fetchHistory(gh, runsFrom);
+  const r = reconcile(history2, usage, { repository: slug, account: owner, period, publicRepo });
+  const from = period.days[0];
+  const to = period.days.at(-1);
+  const cut = history2.length >= 1e3;
+  if (opt.json) {
+    const sources = { measured: basis("measured"), invoiced: basis("invoiced") };
+    print(JSON.stringify({ ...r, from, to, publicRepo, runsFrom: runsFrom.toISOString(), historyCut: cut, sources }, null, 2));
+    return;
+  }
+  print(`
+${bold(slug)}, ${from} to ${to}, in UTC days`);
+  const footer = () => {
+    print(`All Actions minutes of ${owner.login} in these days: ${usd(r.accountMinutes.gross)} at list price, ${usd(r.accountMinutes.net)} charged.`);
+    if (r.unreadable) print(yellow(`GitHub's report had ${count(r.unreadable, "row")} that pushfuse could not read, left out of the totals. Please open an issue.`));
+  };
+  if (!r.byRepository) {
+    print(yellow(`GitHub's billing report for ${owner.login} names no repository, so none of it can be matched to ${slug}.`));
+    footer();
+    return;
+  }
+  const spent = (minutes, dollars) => `${minutes} min  ${usd(dollars)}`;
+  print(table([
+    ["", "Measured", "Invoiced", "Charged"],
+    ...r.days.map((d) => [d.day, spent(d.measured.minutes, d.measured.usd), spent(d.invoiced.minutes, d.invoiced.gross), usd(d.invoiced.net)]),
+    ["Total", spent(r.total.measured.minutes, r.total.measured.usd), spent(r.total.invoiced.minutes, r.total.invoiced.gross), usd(r.total.invoiced.net)]
+  ]));
+  print();
+  const { measured, invoiced } = r.total;
+  const cents = (n) => Math.round(n * 100);
+  const gap = invoiced.gross - measured.usd;
+  if (cents(invoiced.gross) === cents(measured.usd)) print("The run history and the invoice agree.");
+  else if (invoiced.minutes === measured.minutes) {
+    print(`The minutes agree, so the ${usd(Math.abs(gap))} between them is in the price per minute, from the price list of ${PRICE_LIST.version}.`);
+  } else if (gap > 0) {
+    const before = `${runsFrom.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    const missing = [`runs created before ${before}`, "runs deleted since", ...cut ? ["runs past the 1,000 that GitHub lists"] : []];
+    const list2 = `${missing.slice(0, -1).join(", ")} or ${missing.at(-1)}`;
+    print(`GitHub invoiced ${usd(gap)} more than the run history shows. The history has no ${list2}.`);
+  } else print(`The run history shows ${usd(-gap)} more than GitHub invoiced.`);
+  if (r.guessed.length) print(`Priced as a guess, because they are not on GitHub's price list: ${r.guessed.join("; ")}.`);
+  if (r.other.gross > 0) print(`Storage and other Actions usage of ${slug}, which job times can't show: ${usd(r.other.gross)} at list price, ${usd(r.other.net)} charged.`);
+  footer();
+  print(dim(`
+${sourceNote("measured")} A job counts on the UTC day it finished.`));
+  print(dim(`${sourceNote("invoiced")} "Invoiced" is at list price, "Charged" after the usage your plan includes.`));
 }
 async function runStop() {
   const { gh, slug } = client();
@@ -9503,6 +9789,7 @@ var commands = {
   status: runStatus,
   reset: runReset,
   report: runReport,
+  reconcile: runReconcile,
   stop: runStop,
   "pre-push": runPrePush
 };

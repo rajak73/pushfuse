@@ -236,6 +236,7 @@ function printEdits(fixes: FileFix[]): FileFix[] {
     print(bold(f.path));
     for (const e of f.edits) {
       print(dim(`  line ${e.line}: ${e.why}`));
+      for (const l of e.removed ?? []) print(red(`  - ${l}`));
       for (const l of e.added.filter(Boolean)) print(green(`  + ${l}`));
     }
     for (const n of f.notes) print(yellow(`  not changed: ${n}`));

@@ -59,10 +59,63 @@ test('only guards workflows that branches can start', () => {
 
 test('says what it can not guard', () => {
   const notes = (text: string) => guardWorkflow(wf(text)).notes.join('\n');
-  assert.match(notes('on: push\njobs:\n  a:\n    if: always()\n    runs-on: ubuntu-latest\n    steps: []\n'), /"a" runs even when/);
+  const job = (lines: string) => `on: push\njobs:\n  a:\n${lines}    runs-on: ubuntu-latest\n    steps: []\n`;
+  // GitHub ran all three after the fuse had failed: it reads status functions in any case, with spaces too.
+  for (const cond of ['always()', 'Always()', '${{ !cancelled () }}']) assert.match(notes(job(`    if: ${cond}\n`)), /"a" runs even when/);
+  assert.match(notes(job('    needs: ~\n')), /"a" has an empty needs: that we can not rewrite/);
   assert.match(notes('on: push\njobs:\n  fuse:\n    runs-on: ubuntu-latest\n    steps: []\n'), /already has a job named/);
   assert.match(notes('on: push\njobs:\n  a: { runs-on: ubuntu-latest, steps: [] }\n'), /"a" is written on one line/);
   assert.match(notes('on: { push: {}, workflow_call: {} }\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: []\n'), /in the callers/);
+});
+
+test('leaves jobs that need another job alone, because GitHub skips every job below a failed one', () => {
+  // Checked on GitHub: with the fuse failed, build ran and the jobs below it were skipped.
+  const text = `on: push
+jobs:
+  build:
+    if: always()
+    runs-on: ubuntu-latest
+    steps: []
+  test:
+    needs: build
+    strategy:
+      matrix:
+        node: [22, 24]
+    runs-on: ubuntu-latest
+    steps: []
+  lint:
+    strategy:
+      matrix:
+        node: [22, 24]
+    runs-on: ubuntu-latest
+    steps: []
+  report:
+    needs: [lint, test]
+    uses: ./.github/workflows/report.yml
+`;
+  const { edits, notes } = guardWorkflow(wf(text));
+  assert.deepEqual(
+    edits.slice(1).map((e) => [e.line, e.why]),
+    [
+      [5, 'job "build" waits for the fuse'],
+      [18, 'job "lint" waits for the fuse'],
+    ],
+  );
+  assert.deepEqual(notes, ['job "build" runs even when an earlier job fails, so a blown fuse does not stop it']);
+});
+
+test('gives the fuse to a job whose needs list is empty, because GitHub starts it at once', async (t) => {
+  const text = 'on: push\njobs:\n  a:\n    needs: [ ]  # none yet\n    runs-on: ubuntu-latest\n    steps: []\n';
+  const guarded = guardWorkflow(wf(text)).text;
+  assert.match(guarded, /\n {4}needs: fuse {2}# none yet\n {4}runs-on:/);
+  assert.equal(guardWorkflow(wf(guarded)).edits.length, 0);
+
+  const crlf = guardWorkflow(wf(text.replaceAll('\n', '\r\n'))).text;
+  assert.equal(crlf, guarded.replaceAll('\n', '\r\n'));
+
+  const { work } = gitRepo(t, { '.github/workflows/ci.yml': text });
+  const { out } = await cli(['guard'], work);
+  assert.match(out, /line 4: job "a" waits for the fuse\n {2}- {5}needs: \[ \] {2}# none yet\n {2}\+ {5}needs: fuse {2}# none yet\n/);
 });
 
 test('changes files only with --write', async (t) => {

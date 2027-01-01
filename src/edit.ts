@@ -4,6 +4,8 @@ import { type Workflow, parseWorkflow } from './workflow.ts';
 export interface Edit {
   /** Line number in the original file that the new lines go before, counted from 1. */
   line: number;
+  /** Lines of the original file, from `line` on, that the new lines replace. */
+  removed?: string[];
   added: string[];
   why: string;
 }
@@ -93,7 +95,7 @@ export function applyEdits(wf: Workflow, edits: Edit[], undo: (id: string, job: 
   const out = wf.text.split('\n');
   if (crlf && out.at(-1) !== '' && edits.some((e) => e.line > out.length)) out[out.length - 1] += '\r';
   for (const e of [...edits].sort((a, b) => b.line - a.line)) {
-    out.splice(e.line - 1, 0, ...e.added.map((l) => (crlf ? `${l}\r` : l)));
+    out.splice(e.line - 1, e.removed?.length ?? 0, ...e.added.map((l) => (crlf ? `${l}\r` : l)));
   }
   const text = out.join('\n');
   const unsafe = () => new UnsafeEditError(`could not edit ${wf.path} safely, so it was left alone`);

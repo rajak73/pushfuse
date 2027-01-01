@@ -134,11 +134,51 @@ Jobs that already need another job are left as they are: GitHub skips a job when
 Two things to know:
 
 - **Make `fuse` a required check.** GitHub skips the jobs behind a failed one, and [a skipped job may not block merging](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
-- **To let one pull request through,** add the `pushfuse-override` label and re-run the job.
+- **To let one pull request past its branch limits,** someone with write access adds the `pushfuse-override` label and re-runs the job. See [the override label](#the-override-label).
 
 The action reads jobs for this branch first, then other runs from newest to oldest. Each page of up to 100 jobs costs one request. The `max-job-requests` input caps those requests at 100 by default, even on a busy branch. Set it to 0 to check only pushes. The run list is separate, so this budget never cuts the hourly push count short.
 
-Job reads also stop when GitHub reports 200 or fewer requests left. When the action stops early, it still applies the limits to the jobs already read. The summary shows how many runs were counted in full and the `partial` output is `true`. A partial total can prove a limit was exceeded, but it cannot prove usage is under budget.
+Job reads also stop when GitHub reports 200 or fewer requests left. When the action stops early, it still applies the limits to the jobs already read. The summary shows how many runs were counted in full and the `partial` output is `true`. A partial total can prove a limit was exceeded, but it cannot prove usage is under budget, so the action never reports it as under budget: see [When GitHub can't answer](#when-github-cant-answer).
+
+Runs that never started, such as ones waiting for approval or with a broken workflow file, have nothing to bill, so their jobs are not read. Re-runs always are.
+
+#### When GitHub can't answer
+
+The `failure-policy` input says what the action does when it cannot see the whole history. It never lets a push through as under budget when it could not prove that: each of these ends with a `decision` of `warn` or `block`, and the summary says why.
+
+| What happened | `reason` | `auto` (default) | `open` | `closed` |
+|---|---|---|---|---|
+| The rate limit for the token is used up, or a secondary limit is in force | `rate-limited` | block | warn | block |
+| The token may not read the runs (401, 403, or 404 for the run list) | `forbidden` | block | warn | block |
+| GitHub answered with a server error, or not at all, twice | `unavailable` | warn | warn | block |
+| The history was cut short: `max-job-requests`, the 200-request reserve, or more than 1,000 runs in a day | `incomplete` | warn | warn | block |
+
+A passed limit blocks under every policy, even when the history behind it is incomplete. `auto` stops when the check itself cannot run: a rate limit starts again within the hour, and the message says when, so re-run the job then. A missing permission is fixed once. A GitHub outage can last, so `auto` lets builds go on with a warning while it does. Use `closed` when no push may go unchecked, and give it enough `max-job-requests` for a busy day.
+
+Before it gives up, the action tries a request once more after a server error or a dropped connection, and waits out a secondary rate limit when GitHub asks for 10 seconds or less.
+
+#### Outputs
+
+| Output | Values |
+|---|---|
+| `decision` | `allow`, `warn`, `block` or `require-approval`. The step fails on the last two. |
+| `reason` | `within-limits`, `over-limit`, `override`, `rate-limited`, `forbidden`, `unavailable`, `incomplete` or `settings` |
+| `blown` | `true` when a limit was passed and not lifted |
+| `partial` | `true` when the history was not counted in full |
+
+#### The override label
+
+When a pull request passes a branch limit, the action looks for the `override-label` on it, `pushfuse-override` unless you set another. The label lets the pull request through only when all of this holds:
+
+- a person added it, not a bot and not an app acting for someone,
+- that person has write access to the repository (admin, maintain or write; triage is not enough),
+- they added it in the last 24 hours, and it is still on the pull request.
+
+The label lifts the limits for the branch: the pushes an hour and the dollars for the branch. It never lifts `usd-per-day`, the limit for the whole repository. If GitHub cannot say who added the label or what access they have, the label does not count. Without a label, the `decision` is `require-approval` and the message says what is missing. A push with no pull request cannot be let through this way.
+
+#### Inputs a branch can't loosen
+
+A branch can change its own workflow files, and with them the inputs it passes to the action. So inputs may always tighten what the default branch sets, but they may loosen it only when the run uses the default branch's workflows: on the default branch itself, or when the `.github` folder of the commit is the same as the default branch's. Loosening means a higher limit than `.pushfuse.yml` (or the defaults when there is no file), `max-job-requests` under 100, `failure-policy: open`, or an `override-label` with another name. Otherwise those inputs are set aside, and the summary names them. The check costs two requests, and the action makes them only when an input loosens something.
 
 ## Limits
 
@@ -155,7 +195,7 @@ only-agents: false             # true: people can push as often as they like
 public-repo: false             # true: standard runners are free
 ```
 
-The action reads this file from your default branch, so a branch can't raise its own limit.
+The action reads this file from your default branch, so a branch can't raise its own limit. The inputs of the action can lower the limits, and raise them only when the run uses the default branch's workflows, as [above](#inputs-a-branch-cant-loosen).
 
 Run `pushfuse report` once, and the hook uses your real run times in place of the 5 minutes.
 
@@ -166,7 +206,12 @@ Run `pushfuse report` once, and the hook uses your real run times in place of th
 - **Some things are only known at run time,** such as step outputs and matrices built by a script. Then pushfuse says "up to" or "at least", and why.
 - **Pushes to your default branch** only count towards the limit for the whole repository when the action checks them, so a busy team can merge all day. The hook counts them like any other branch.
 - **Scheduled and manual runs** are not counted by the hook. The action counts their cost.
-- **When pushfuse can't decide, it lets the push through** and says why. A bug here should never keep you from your work.
+- **The action cannot know what the jobs of this push will cost** before they run. It compares what GitHub has already billed in the last 24 hours, with running jobs billed up to now. The hook adds its estimate for the push.
+- **The 24 hours are counted by when a run was created.** A long run that started before the window is not counted, nor one started long after its push.
+- **Runner labels that GitHub's price list doesn't have** are priced as the smallest paid runner, also in public repositories, and the summary says which ones were guessed. Put `self-hosted` in `runs-on` for your own machines, and they cost nothing.
+- **The override label trusts write access.** A tool that acts with a person's own token counts as that person. Give agents a token without write access, or a GitHub App, whose labels never count.
+- **A branch that changes its workflow can still remove the fuse.** Inputs can't raise the limits, but the jobs run from the branch's workflow. A required `fuse` check stops the merge, and a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) stops the spending.
+- **The hook lets a push through when it can't decide,** and says why. A bug there should never keep you from your work. The action follows `failure-policy`, above.
 
 ## Can you trust the job count?
 

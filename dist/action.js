@@ -7417,6 +7417,7 @@ function parseConfig(text) {
 }
 
 // src/pricing.ts
+var PRICE_LIST = { version: "2026-12-30" };
 var LINUX_X64 = { 1: 2e-3, 2: 6e-3, 4: 0.012, 8: 0.022, 16: 0.042, 32: 0.082, 64: 0.162, 96: 0.252 };
 var LINUX_ARM = { 2: 5e-3, 4: 8e-3, 8: 0.014, 16: 0.026, 32: 0.05, 64: 0.098 };
 var WINDOWS_X64 = { 2: 0.01, 4: 0.022, 8: 0.042, 16: 0.082, 32: 0.162, 64: 0.322, 96: 0.552 };
@@ -7462,11 +7463,14 @@ var GitHubError = class extends Error {
   kind;
   /** When GitHub said to try again, in milliseconds since 1970. */
   retryAt;
-  constructor(status, message, kind = kindOf(status), retryAt) {
+  /** The token scopes GitHub says it accepts for this request, when it refused one. */
+  scopes;
+  constructor(status, message, more = {}) {
     super(message);
     this.status = status;
-    this.kind = kind;
-    this.retryAt = retryAt;
+    this.kind = more.kind ?? kindOf(status);
+    this.retryAt = more.retryAt;
+    this.scopes = more.scopes;
   }
 };
 var kindOf = (status) => status === 401 || status === 403 ? "forbidden" : status === 404 ? "not-found" : status === 429 ? "rate-limited" : "unavailable";
@@ -7510,13 +7514,15 @@ var GitHub = class {
   /**
    * One request, tried a second time after a server error, a dropped connection or a short secondary rate limit.
    * Anything else that is not a success throws a GitHubError that says what kind of failure it was.
+   * `path` is below this repository, or below the API root when `root` is set.
    */
   async request(path, init = {}) {
-    const where = `${this.slug}${path.split("?")[0]}`;
+    const route = init.root ? path : `/repos/${this.slug}${path}`;
+    const where = (init.root ? path.slice(1) : `${this.slug}${path}`).replace(/\?.*/, "");
     for (let attempt = 1; ; attempt++) {
       let res;
       try {
-        res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
+        res = await fetch(`${this.base}${route}`, {
           method: init.method ?? "GET",
           headers: {
             accept: init.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
@@ -7532,11 +7538,11 @@ var GitHub = class {
           continue;
         }
         const why = e.name === "TimeoutError" ? `no answer in ${TIMEOUT / 1e3} seconds` : e.message;
-        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, "unavailable");
+        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, { kind: "unavailable" });
       }
       this.track(res.headers);
       if (res.ok) return res;
-      const { error, retryIn } = await this.failure(res, where);
+      const { error, retryIn } = await this.failure(res, where, !init.root);
       if (attempt === 1 && retryIn !== void 0) {
         await sleep(retryIn);
         continue;
@@ -7551,7 +7557,7 @@ var GitHub = class {
     if (reset !== void 0) this.reset = reset * 1e3;
   }
   /** Tell a used-up rate limit from a missing permission. GitHub answers 403 or 429 for both. */
-  async failure(res, where) {
+  async failure(res, where, inRepo) {
     const { status } = res;
     let message = "";
     if (status === 403 || status === 429) message = await messageOf(res);
@@ -7565,22 +7571,38 @@ var GitHub = class {
       const retryAt = retryAfter !== void 0 ? now + retryAfter * 1e3 : primary ? this.reset : now + SECONDARY_WAIT;
       const until = retryAt === void 0 ? "" : ` until ${clock(retryAt)}`;
       const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
-      const error = new GitHubError(status, `${prefix}: ${what}`, "rate-limited", retryAt);
+      const error = new GitHubError(status, `${prefix}: ${what}`, { kind: "rate-limited", retryAt });
       const wait = secondary && retryAfter !== void 0 ? retryAfter * 1e3 : void 0;
       return { error, retryIn: wait !== void 0 && wait <= MAX_RETRY_WAIT ? wait : void 0 };
     }
-    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`) };
+    const scopes = res.headers.get("x-accepted-oauth-scopes")?.trim() || void 0;
+    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`, { scopes }) };
     if (status === 403 || status === 404) {
       const said = message ? `: ${message.replace(/\.?$/, ".")}` : ".";
-      return { error: new GitHubError(status, `${prefix}${said} Check that the token can read this repository.`) };
+      const hint = inRepo ? " Check that the token can read this repository." : "";
+      return { error: new GitHubError(status, `${prefix}${said}${hint}`, { scopes }) };
     }
     return { error: new GitHubError(status, prefix), retryIn: status >= 500 ? RETRY_DELAY : void 0 };
   }
-  async json(path) {
-    return (await this.request(path)).json();
+  async json(path, root = false) {
+    return (await this.request(path, { root })).json();
+  }
+  /** Who owns the repository, which is the account GitHub bills, and whether it is public. */
+  async repository() {
+    const repo = await this.json("");
+    const login = repo.owner?.login ?? this.slug.split("/")[0];
+    return { publicRepo: !repo.private, owner: { login, organization: repo.owner?.type === "Organization" } };
   }
   async isPublic() {
-    return !(await this.json("")).private;
+    return (await this.repository()).publicRepo;
+  }
+  /**
+   * GitHub's billing usage report for one month of an account: a row for each day, product, SKU and repository.
+   * Only an owner or billing manager may read it, with a classic token. The rows are returned as GitHub sent them.
+   */
+  async billingUsage(account, year, month) {
+    const kind = account.organization ? "organizations" : "users";
+    return this.json(`/${kind}/${encodeURIComponent(account.login)}/settings/billing/usage?year=${year}&month=${month}`, true);
   }
   /** Newest first. GitHub returns at most 1,000 runs for one search. */
   async runsSince(since, filter = {}) {
@@ -7725,6 +7747,17 @@ function passedLimit(u, limits) {
     return { scope: "repo", reason: `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}` };
   }
   return void 0;
+}
+
+// src/sources.ts
+var HOW = {
+  estimated: "the jobs the workflow files start",
+  measured: "how long the jobs GitHub ran took",
+  invoiced: "GitHub's billing usage report"
+};
+function sourceNote(source) {
+  if (source === "invoiced") return `Invoiced dollars come from ${HOW.invoiced}.`;
+  return `Dollars are ${source}: ${HOW[source]}, at GitHub's list prices of ${PRICE_LIST.version}, before the usage your plan includes.`;
 }
 
 // src/report.ts
@@ -7950,6 +7983,7 @@ async function settle(gh, config, wanted, defaultBranch, pr) {
   if (looser.length === 0 || await runsDefaultWorkflows(gh, defaultBranch, pr)) return { settings: asked, notUsed: [] };
   return { settings: safe, notUsed: looser };
 }
+var showsDollars = (result, publicRepo) => !publicRepo || result.usage.repoUsd > 0;
 function table(result, publicRepo) {
   const { usage, limits } = result;
   const cap = (n, format = String) => Number.isFinite(n) ? format(n) : "none";
@@ -7958,7 +7992,7 @@ function table(result, publicRepo) {
     "|---|---:|---:|",
     `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${cap(limits.pushesPerHour)} |`
   ];
-  if (!publicRepo || usage.repoUsd > 0) {
+  if (showsDollars(result, publicRepo)) {
     rows.push(
       `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${cap(limits.usdPerBranchPerDay, usd)} |`,
       `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`
@@ -7986,6 +8020,7 @@ function report(decision, result, publicRepo, notes, label) {
   const parts = [`### ${title(decision)}`];
   if (code !== "within-limits") parts.push(message);
   if (result) parts.push(table(result, publicRepo));
+  if (result && showsDollars(result, publicRepo)) parts.push(sourceNote("measured"));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join("\n\n")}

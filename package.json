@@ -24,7 +24,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
-    "test": "node --test \"test/*.test.ts\"",
+    "test": "node --test \"test/*.test.ts\" \"packages/*/test/*.test.ts\"",
     "check": "npm run typecheck && npm run build && npm test",
     "demo": "npm run build && node scripts/demo.mjs",
     "page": "node scripts/page.mjs",

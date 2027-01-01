@@ -1,3 +1,4 @@
+import type { Verdict } from '@pushfuse/core/api';
 import type { Gap, Override } from './gate.ts';
 import { clock } from './github.ts';
 import type { Passed } from './limits.ts';
@@ -13,8 +14,6 @@ export const FAILURE_POLICIES = ['open', 'auto', 'closed'] as const;
 export type FailurePolicy = (typeof FAILURE_POLICIES)[number];
 export const DEFAULT_FAILURE_POLICY: FailurePolicy = 'auto';
 
-/** allow and warn let the build go on, block and require-approval stop it. */
-export type Verdict = 'allow' | 'warn' | 'block' | 'require-approval';
 export type Code = 'within-limits' | 'over-limit' | 'override' | Gap['kind'] | 'settings';
 
 export interface Decision {

@@ -16,6 +16,8 @@ export interface Run {
   html_url: string;
   actor: { login: string } | null;
   head_repository: { full_name: string } | null;
+  /** 1 for the first attempt, higher for each re-run. */
+  run_attempt?: number;
 }
 
 export interface Job {
@@ -27,11 +29,70 @@ export interface Job {
   completed_at: string | null;
 }
 
+export interface RunList {
+  /** Newest first, each run once. */
+  runs: Run[];
+  /** GitHub lists at most 1,000 runs for one search, so older ones may be missing. */
+  truncated: boolean;
+}
+
+export interface IssueEvent {
+  event: string;
+  created_at: string;
+  actor: { login: string; type: string } | null;
+  label?: { name: string };
+  /** Set when an app made the change, also when it acted for a person. */
+  performed_via_github_app?: unknown;
+}
+
+/**
+ * What kind of failure it was, which decides what the fuse does about it.
+ * rate-limited: the token may make no more requests for now. forbidden: the token may not read this.
+ * not-found: it does not exist, or the token may not see it. unavailable: no usable answer, or none at all.
+ */
+export type FailureKind = 'rate-limited' | 'forbidden' | 'not-found' | 'unavailable';
+
+/** A request that GitHub refused or did not answer. `status` is 0 when no answer came. */
 export class GitHubError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly kind: FailureKind;
+  /** When GitHub said to try again, in milliseconds since 1970. */
+  readonly retryAt: number | undefined;
+  constructor(status: number, message: string, kind: FailureKind = kindOf(status), retryAt?: number) {
     super(message);
     this.status = status;
+    this.kind = kind;
+    this.retryAt = retryAt;
+  }
+}
+
+const kindOf = (status: number): FailureKind =>
+  status === 401 || status === 403 ? 'forbidden' : status === 404 ? 'not-found' : status === 429 ? 'rate-limited' : 'unavailable';
+
+const TIMEOUT = 20_000;
+/** A server error or a dropped connection is tried once more after this long. */
+const RETRY_DELAY = 1_000;
+/** A secondary rate limit is waited out once if it ends this soon. A longer one fails the request. */
+const MAX_RETRY_WAIT = 10_000;
+/** GitHub asks for at least a minute when a secondary limit comes without a retry-after header. */
+const SECONDARY_WAIT = 60_000;
+const MAX_RUN_PAGES = 10;
+
+const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+export const clock = (ms: number): string => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+
+/** A header that holds a whole number, such as a count or a number of seconds. */
+function wholeNumber(header: string | null): number | undefined {
+  return header !== null && /^\d+$/.test(header.trim()) ? Number(header) : undefined;
+}
+
+/** The `message` of an error body, which is how GitHub tells a rate limit from a missing permission. */
+async function messageOf(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as { message?: unknown };
+    return typeof body.message === 'string' ? body.message.slice(0, 300) : '';
+  } catch {
+    return '';
   }
 }
 
@@ -49,9 +110,16 @@ export class GitHub {
   private readonly token: string | undefined;
   private readonly base: string;
   private remaining = Infinity;
+  private reset: number | undefined;
 
+  /** Requests left for this token, as GitHub last said. Never more than the last answer, minus what was used since. */
   get rateLimitRemaining(): number {
     return this.remaining;
+  }
+
+  /** When the rate limit starts again, in milliseconds since 1970, once GitHub has said. */
+  get rateLimitReset(): number | undefined {
+    return this.reset;
   }
 
   constructor(slug: string, token: string | undefined, base = process.env.GITHUB_API_URL ?? 'https://api.github.com') {
@@ -60,25 +128,77 @@ export class GitHub {
     this.base = base.replace(/\/$/, '');
   }
 
+  /**
+   * One request, tried a second time after a server error, a dropped connection or a short secondary rate limit.
+   * Anything else that is not a success throws a GitHubError that says what kind of failure it was.
+   */
   private async request(path: string, init: { method?: string; raw?: boolean } = {}): Promise<Response> {
-    const res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
-      method: init.method ?? 'GET',
-      headers: {
-        accept: init.raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
-        'user-agent': 'pushfuse',
-        'x-github-api-version': '2022-11-28',
-        ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
-      },
-      signal: AbortSignal.timeout(20_000),
-    });
-    const left = res.headers.get('x-ratelimit-remaining');
-    this.remaining = Math.min(this.remaining - 1, left && /^\d+$/.test(left) ? Number(left) : Infinity);
-    if (!res.ok) {
-      await res.body?.cancel();
-      const hint = res.status === 404 || res.status === 401 || res.status === 403 ? ' (check that the token can read this repository)' : '';
-      throw new GitHubError(res.status, `GitHub answered ${res.status} for ${this.slug}${path.split('?')[0]}${hint}`);
+    const where = `${this.slug}${path.split('?')[0]}`;
+    for (let attempt = 1; ; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
+          method: init.method ?? 'GET',
+          headers: {
+            accept: init.raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+            'user-agent': 'pushfuse',
+            'x-github-api-version': '2022-11-28',
+            ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
+          },
+          signal: AbortSignal.timeout(TIMEOUT),
+        });
+      } catch (e) {
+        if (attempt === 1) {
+          await sleep(RETRY_DELAY);
+          continue;
+        }
+        const why = (e as Error).name === 'TimeoutError' ? `no answer in ${TIMEOUT / 1000} seconds` : (e as Error).message;
+        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, 'unavailable');
+      }
+      this.track(res.headers);
+      if (res.ok) return res;
+      const { error, retryIn } = await this.failure(res, where);
+      if (attempt === 1 && retryIn !== undefined) {
+        await sleep(retryIn);
+        continue;
+      }
+      throw error;
     }
-    return res;
+  }
+
+  private track(headers: Headers): void {
+    const left = wholeNumber(headers.get('x-ratelimit-remaining'));
+    this.remaining = Math.min(this.remaining - 1, left ?? Infinity);
+    const reset = wholeNumber(headers.get('x-ratelimit-reset'));
+    if (reset !== undefined) this.reset = reset * 1000;
+  }
+
+  /** Tell a used-up rate limit from a missing permission. GitHub answers 403 or 429 for both. */
+  private async failure(res: Response, where: string): Promise<{ error: GitHubError; retryIn?: number }> {
+    const { status } = res;
+    let message = '';
+    if (status === 403 || status === 429) message = await messageOf(res);
+    else await res.body?.cancel();
+    const retryAfter = wholeNumber(res.headers.get('retry-after'));
+    const primary = (status === 403 || status === 429) && wholeNumber(res.headers.get('x-ratelimit-remaining')) === 0;
+    const secondary = !primary && (status === 429 || (status === 403 && (retryAfter !== undefined || /rate limit/i.test(message))));
+    const prefix = `GitHub answered ${status} for ${where}`;
+
+    if (primary || secondary) {
+      const now = Date.now();
+      const retryAt = retryAfter !== undefined ? now + retryAfter * 1000 : primary ? this.reset : now + SECONDARY_WAIT;
+      const until = retryAt === undefined ? '' : ` until ${clock(retryAt)}`;
+      const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
+      const error = new GitHubError(status, `${prefix}: ${what}`, 'rate-limited', retryAt);
+      const wait = secondary && retryAfter !== undefined ? retryAfter * 1000 : undefined;
+      return { error, retryIn: wait !== undefined && wait <= MAX_RETRY_WAIT ? wait : undefined };
+    }
+    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`) };
+    if (status === 403 || status === 404) {
+      const said = message ? `: ${message.replace(/\.?$/, '.')}` : '.';
+      return { error: new GitHubError(status, `${prefix}${said} Check that the token can read this repository.`) };
+    }
+    return { error: new GitHubError(status, prefix), retryIn: status >= 500 ? RETRY_DELAY : undefined };
   }
   private async json<T>(path: string): Promise<T> {
     return (await this.request(path)).json() as Promise<T>;
@@ -89,17 +209,18 @@ export class GitHub {
   }
 
   /** Newest first. GitHub returns at most 1,000 runs for one search. */
-  async runsSince(since: Date, filter: { branch?: string } = {}): Promise<Run[]> {
+  async runsSince(since: Date, filter: { branch?: string } = {}): Promise<RunList> {
     const query = new URLSearchParams({ per_page: '100', created: `>=${since.toISOString().slice(0, 19)}Z` });
     if (filter.branch) query.set('branch', filter.branch);
-    const out: Run[] = [];
-    for (let page = 1; page <= 10; page++) {
+    const byId = new Map<number, Run>();
+    for (let page = 1; page <= MAX_RUN_PAGES; page++) {
       query.set('page', String(page));
       const { workflow_runs: runs } = await this.json<{ workflow_runs: Run[] }>(`/actions/runs?${query}`);
-      out.push(...runs);
-      if (runs.length < 100) break;
+      // A run that starts while we read moves the others down a page, so one can come twice. Count it once.
+      for (const run of runs) if (!byId.has(run.id)) byId.set(run.id, run);
+      if (runs.length < 100) return { runs: [...byId.values()], truncated: false };
     }
-    return out;
+    return { runs: [...byId.values()], truncated: true };
   }
 
   /**
@@ -146,6 +267,38 @@ export class GitHub {
 
   async labels(issue: number): Promise<string[]> {
     return (await this.json<{ name: string }[]>(`/issues/${issue}/labels?per_page=100`)).map((l) => l.name);
+  }
+
+  /** Oldest first, or undefined when there are more than we read, because then the newest are missing. */
+  async issueEvents(issue: number, maxPages = 10): Promise<IssueEvent[] | undefined> {
+    const out: IssueEvent[] = [];
+    for (let page = 1; page <= maxPages; page++) {
+      const events = await this.json<IssueEvent[]>(`/issues/${issue}/events?per_page=100&page=${page}`);
+      out.push(...events);
+      if (events.length < 100) return out;
+    }
+    return undefined;
+  }
+
+  /** "admin", "write", "read" or "none". GitHub reports the maintain role as "write" and triage as "read". */
+  async permission(login: string): Promise<string> {
+    return (await this.json<{ permission: string }>(`/collaborators/${encodeURIComponent(login)}/permission`)).permission;
+  }
+
+  /**
+   * What a folder holds at a commit, or on the default branch without one. Folders carry the SHA of their whole
+   * tree, so two equal answers mean every file below is the same. Empty when there is no such folder.
+   */
+  async folderId(path: string, ref?: string): Promise<string> {
+    try {
+      const entries = await this.json<{ type: string; path: string; sha: string }[] | { sha: string }>(
+        `/contents/${path}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
+      );
+      return Array.isArray(entries) ? entries.map((e) => `${e.type} ${e.path} ${e.sha}`).sort().join('\n') : entries.sha;
+    } catch (e) {
+      if (e instanceof GitHubError && e.kind === 'not-found') return '';
+      throw e;
+    }
   }
 
   /** A file on the default branch, or undefined when there is none. */

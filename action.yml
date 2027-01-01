@@ -9,22 +9,29 @@ inputs:
     description: Token that can read this repository's runs. The default needs "actions, contents and pull-requests - read".
     default: ${{ github.token }}
   pushes-per-hour:
-    description: Pushes to one branch in an hour. Overrides .pushfuse.yml.
+    description: Pushes to one branch in an hour. Overrides .pushfuse.yml, but can only lower it when the run does not use the default branch's workflows.
   usd-per-branch-per-day:
-    description: Dollars one branch may use in 24 hours. Overrides .pushfuse.yml.
+    description: Dollars one branch may use in 24 hours. Overrides .pushfuse.yml, but can only lower it when the run does not use the default branch's workflows.
   usd-per-day:
-    description: Dollars the repository may use in 24 hours. Overrides .pushfuse.yml.
+    description: Dollars the repository may use in 24 hours. Overrides .pushfuse.yml, but can only lower it when the run does not use the default branch's workflows.
   max-job-requests:
-    description: Maximum job list requests per check, counting each page. Set to 0 to check only pushes.
+    description: Maximum job list requests per check, counting each page. Set to 0 to check only pushes. A run that does not use the default branch's workflows makes at least 100.
     default: '100'
+  failure-policy:
+    description: What to do when GitHub cannot give the whole history. "auto" stops the build when the rate limit is used up or the token lacks a permission, and warns when GitHub is failing or the history is incomplete. "open" always warns. "closed" always stops.
+    default: auto
   override-label:
-    description: A pull request with this label is let through. Leave empty to turn this off.
+    description: A pull request with this label is let past its branch limits, never the one for the repository, when a person with write access added it in the last 24 hours. Leave empty to turn this off.
     default: pushfuse-override
 outputs:
   blown:
-    description: '"true" when a limit was reached.'
+    description: '"true" when a limit was reached and not lifted.'
   partial:
     description: '"true" when job history is incomplete or GitHub could not be checked.'
+  decision:
+    description: '"allow", "warn", "block" or "require-approval". The step fails on the last two.'
+  reason:
+    description: '"within-limits", "over-limit", "override", "rate-limited", "forbidden", "unavailable", "incomplete" or "settings".'
 runs:
   using: node24
   main: dist/action.js

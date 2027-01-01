@@ -1147,16 +1147,16 @@ var require_stringifyString = __commonJS({
     function lineLengthOverLimit(str, lineWidth, indentLength) {
       if (!lineWidth || lineWidth < 0)
         return false;
-      const limit2 = lineWidth - indentLength;
+      const limit = lineWidth - indentLength;
       const strLen = str.length;
-      if (strLen <= limit2)
+      if (strLen <= limit)
         return false;
       for (let i = 0, start = 0; i < strLen; ++i) {
         if (str[i] === "\n") {
-          if (i - start > limit2)
+          if (i - start > limit)
             return true;
           start = i + 1;
-          if (strLen - start <= limit2)
+          if (strLen - start <= limit)
             return false;
         }
       }
@@ -7448,54 +7448,133 @@ function priceRunner(labels) {
   const cores = Number(/(\d+)[-_ ]?(?:v?cpus?|cores?)\b/.exec(l)?.[1] ?? 0);
   if (cores) {
     const arm = /arm/.test(l);
-    const table = /windows/.test(l) ? arm ? WINDOWS_ARM : WINDOWS_X64 : arm ? LINUX_ARM : LINUX_X64;
-    const usd2 = table[cores];
+    const table2 = /windows/.test(l) ? arm ? WINDOWS_ARM : WINDOWS_X64 : arm ? LINUX_ARM : LINUX_X64;
+    const usd2 = table2[cores];
     if (usd2 !== void 0) return { ...base, usdPerMinute: usd2, standard: false, guessed: true };
   }
-  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 6e-3, guessed: true };
+  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 6e-3, standard: false, guessed: true };
 }
 var billedMinutes = (minutes) => minutes <= 0 ? 0 : Math.max(1, Math.ceil(minutes));
 
 // src/github.ts
 var GitHubError = class extends Error {
   status;
-  constructor(status, message) {
+  kind;
+  /** When GitHub said to try again, in milliseconds since 1970. */
+  retryAt;
+  constructor(status, message, kind = kindOf(status), retryAt) {
     super(message);
     this.status = status;
+    this.kind = kind;
+    this.retryAt = retryAt;
   }
 };
+var kindOf = (status) => status === 401 || status === 403 ? "forbidden" : status === 404 ? "not-found" : status === 429 ? "rate-limited" : "unavailable";
+var TIMEOUT = 2e4;
+var RETRY_DELAY = 1e3;
+var MAX_RETRY_WAIT = 1e4;
+var SECONDARY_WAIT = 6e4;
+var MAX_RUN_PAGES = 10;
+var sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+var clock = (ms) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+function wholeNumber(header) {
+  return header !== null && /^\d+$/.test(header.trim()) ? Number(header) : void 0;
+}
+async function messageOf(res) {
+  try {
+    const body = await res.json();
+    return typeof body.message === "string" ? body.message.slice(0, 300) : "";
+  } catch {
+    return "";
+  }
+}
 var GitHub = class {
   slug;
   token;
   base;
   remaining = Infinity;
+  reset;
+  /** Requests left for this token, as GitHub last said. Never more than the last answer, minus what was used since. */
   get rateLimitRemaining() {
     return this.remaining;
+  }
+  /** When the rate limit starts again, in milliseconds since 1970, once GitHub has said. */
+  get rateLimitReset() {
+    return this.reset;
   }
   constructor(slug, token, base = process.env.GITHUB_API_URL ?? "https://api.github.com") {
     this.slug = slug;
     this.token = token;
     this.base = base.replace(/\/$/, "");
   }
+  /**
+   * One request, tried a second time after a server error, a dropped connection or a short secondary rate limit.
+   * Anything else that is not a success throws a GitHubError that says what kind of failure it was.
+   */
   async request(path, init = {}) {
-    const res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
-      method: init.method ?? "GET",
-      headers: {
-        accept: init.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
-        "user-agent": "pushfuse",
-        "x-github-api-version": "2022-11-28",
-        ...this.token ? { authorization: `Bearer ${this.token}` } : {}
-      },
-      signal: AbortSignal.timeout(2e4)
-    });
-    const left = res.headers.get("x-ratelimit-remaining");
-    this.remaining = Math.min(this.remaining - 1, left && /^\d+$/.test(left) ? Number(left) : Infinity);
-    if (!res.ok) {
-      await res.body?.cancel();
-      const hint = res.status === 404 || res.status === 401 || res.status === 403 ? " (check that the token can read this repository)" : "";
-      throw new GitHubError(res.status, `GitHub answered ${res.status} for ${this.slug}${path.split("?")[0]}${hint}`);
+    const where = `${this.slug}${path.split("?")[0]}`;
+    for (let attempt = 1; ; attempt++) {
+      let res;
+      try {
+        res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
+          method: init.method ?? "GET",
+          headers: {
+            accept: init.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
+            "user-agent": "pushfuse",
+            "x-github-api-version": "2022-11-28",
+            ...this.token ? { authorization: `Bearer ${this.token}` } : {}
+          },
+          signal: AbortSignal.timeout(TIMEOUT)
+        });
+      } catch (e) {
+        if (attempt === 1) {
+          await sleep(RETRY_DELAY);
+          continue;
+        }
+        const why = e.name === "TimeoutError" ? `no answer in ${TIMEOUT / 1e3} seconds` : e.message;
+        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, "unavailable");
+      }
+      this.track(res.headers);
+      if (res.ok) return res;
+      const { error, retryIn } = await this.failure(res, where);
+      if (attempt === 1 && retryIn !== void 0) {
+        await sleep(retryIn);
+        continue;
+      }
+      throw error;
     }
-    return res;
+  }
+  track(headers) {
+    const left = wholeNumber(headers.get("x-ratelimit-remaining"));
+    this.remaining = Math.min(this.remaining - 1, left ?? Infinity);
+    const reset = wholeNumber(headers.get("x-ratelimit-reset"));
+    if (reset !== void 0) this.reset = reset * 1e3;
+  }
+  /** Tell a used-up rate limit from a missing permission. GitHub answers 403 or 429 for both. */
+  async failure(res, where) {
+    const { status } = res;
+    let message = "";
+    if (status === 403 || status === 429) message = await messageOf(res);
+    else await res.body?.cancel();
+    const retryAfter = wholeNumber(res.headers.get("retry-after"));
+    const primary = (status === 403 || status === 429) && wholeNumber(res.headers.get("x-ratelimit-remaining")) === 0;
+    const secondary = !primary && (status === 429 || status === 403 && (retryAfter !== void 0 || /rate limit/i.test(message)));
+    const prefix = `GitHub answered ${status} for ${where}`;
+    if (primary || secondary) {
+      const now = Date.now();
+      const retryAt = retryAfter !== void 0 ? now + retryAfter * 1e3 : primary ? this.reset : now + SECONDARY_WAIT;
+      const until = retryAt === void 0 ? "" : ` until ${clock(retryAt)}`;
+      const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
+      const error = new GitHubError(status, `${prefix}: ${what}`, "rate-limited", retryAt);
+      const wait = secondary && retryAfter !== void 0 ? retryAfter * 1e3 : void 0;
+      return { error, retryIn: wait !== void 0 && wait <= MAX_RETRY_WAIT ? wait : void 0 };
+    }
+    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`) };
+    if (status === 403 || status === 404) {
+      const said = message ? `: ${message.replace(/\.?$/, ".")}` : ".";
+      return { error: new GitHubError(status, `${prefix}${said} Check that the token can read this repository.`) };
+    }
+    return { error: new GitHubError(status, prefix), retryIn: status >= 500 ? RETRY_DELAY : void 0 };
   }
   async json(path) {
     return (await this.request(path)).json();
@@ -7507,14 +7586,14 @@ var GitHub = class {
   async runsSince(since, filter = {}) {
     const query = new URLSearchParams({ per_page: "100", created: `>=${since.toISOString().slice(0, 19)}Z` });
     if (filter.branch) query.set("branch", filter.branch);
-    const out = [];
-    for (let page = 1; page <= 10; page++) {
+    const byId = /* @__PURE__ */ new Map();
+    for (let page = 1; page <= MAX_RUN_PAGES; page++) {
       query.set("page", String(page));
       const { workflow_runs: runs } = await this.json(`/actions/runs?${query}`);
-      out.push(...runs);
-      if (runs.length < 100) break;
+      for (const run of runs) if (!byId.has(run.id)) byId.set(run.id, run);
+      if (runs.length < 100) return { runs: [...byId.values()], truncated: false };
     }
-    return out;
+    return { runs: [...byId.values()], truncated: true };
   }
   /**
    * Every run that has not finished. GitHub's status filter lags: a run on its way from queued to running can be
@@ -7555,6 +7634,35 @@ var GitHub = class {
   async labels(issue) {
     return (await this.json(`/issues/${issue}/labels?per_page=100`)).map((l) => l.name);
   }
+  /** Oldest first, or undefined when there are more than we read, because then the newest are missing. */
+  async issueEvents(issue, maxPages = 10) {
+    const out = [];
+    for (let page = 1; page <= maxPages; page++) {
+      const events = await this.json(`/issues/${issue}/events?per_page=100&page=${page}`);
+      out.push(...events);
+      if (events.length < 100) return out;
+    }
+    return void 0;
+  }
+  /** "admin", "write", "read" or "none". GitHub reports the maintain role as "write" and triage as "read". */
+  async permission(login) {
+    return (await this.json(`/collaborators/${encodeURIComponent(login)}/permission`)).permission;
+  }
+  /**
+   * What a folder holds at a commit, or on the default branch without one. Folders carry the SHA of their whole
+   * tree, so two equal answers mean every file below is the same. Empty when there is no such folder.
+   */
+  async folderId(path, ref) {
+    try {
+      const entries = await this.json(
+        `/contents/${path}${ref ? `?ref=${encodeURIComponent(ref)}` : ""}`
+      );
+      return Array.isArray(entries) ? entries.map((e) => `${e.type} ${e.path} ${e.sha}`).sort().join("\n") : entries.sha;
+    } catch (e) {
+      if (e instanceof GitHubError && e.kind === "not-found") return "";
+      throw e;
+    }
+  }
   /** A file on the default branch, or undefined when there is none. */
   async file(path) {
     try {
@@ -7574,17 +7682,47 @@ function billJob(job, publicRepo, now) {
   return { minutes: runner.selfHosted ? 0 : minutes, usd: publicRepo && runner.standard ? 0 : minutes * runner.usdPerMinute };
 }
 
+// src/decision.ts
+var FAILURE_POLICIES = ["open", "auto", "closed"];
+var DEFAULT_FAILURE_POLICY = "auto";
+var STOPS = {
+  open: [],
+  auto: ["rate-limited", "forbidden"],
+  closed: ["rate-limited", "forbidden", "unavailable", "incomplete"]
+};
+var stricter = (a, b) => FAILURE_POLICIES.indexOf(a) >= FAILURE_POLICIES.indexOf(b) ? a : b;
+function decide(facts, policy) {
+  const { over, override, lifted, gap } = facts;
+  if (over) {
+    if (over.scope === "branch" && facts.canOverride) {
+      const how = override?.note ?? "Someone with write access can add the override label and re-run this job.";
+      return { verdict: "require-approval", code: "over-limit", message: `Stopped because ${over.reason}. ${how}` };
+    }
+    return { verdict: "block", code: "over-limit", message: `Stopped because ${over.reason}.` };
+  }
+  if (gap) {
+    const what = /[.!?]$/.test(gap.detail) ? gap.detail : `${gap.detail}.`;
+    if (STOPS[policy].includes(gap.kind)) {
+      const retry = gap.retryAt === void 0 ? "" : ` Re-run this job after ${clock(gap.retryAt)}.`;
+      return { verdict: "block", code: gap.kind, message: `${what} With failure-policy ${policy}, the build stops until it can be checked.${retry}` };
+    }
+    return { verdict: "warn", code: gap.kind, message: `${what} With failure-policy ${policy}, the build goes on without a full check.` };
+  }
+  if (override?.granted && lifted) return { verdict: "allow", code: "override", message: `Let through although ${lifted.reason}: ${override.note}` };
+  return { verdict: "allow", code: "within-limits", message: "Fuse holds." };
+}
+
 // src/limits.ts
 var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-function overLimit(u, limits) {
+function passedLimit(u, limits) {
   if (u.branchPushesLastHour > limits.pushesPerHour) {
-    return `this would be push ${u.branchPushesLastHour} to the branch in an hour, and the limit is ${limits.pushesPerHour}`;
+    return { scope: "branch", reason: `this would be push ${u.branchPushesLastHour} to the branch in an hour, and the limit is ${limits.pushesPerHour}` };
   }
   if (u.branchUsd > limits.usdPerBranchPerDay) {
-    return `this branch would reach ${usd(u.branchUsd)} in 24 hours, and the limit is ${usd(limits.usdPerBranchPerDay)}`;
+    return { scope: "branch", reason: `this branch would reach ${usd(u.branchUsd)} in 24 hours, and the limit is ${usd(limits.usdPerBranchPerDay)}` };
   }
   if (u.repoUsd > limits.usdPerDay) {
-    return `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}`;
+    return { scope: "repo", reason: `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}` };
   }
   return void 0;
 }
@@ -7596,26 +7734,52 @@ var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ??
 var HOUR = 36e5;
 var RATE_LIMIT_RESERVE = 200;
 var DEFAULT_JOB_REQUESTS = 100;
+function jobsGap(error) {
+  const kind = error instanceof GitHubError ? error.kind : "unavailable";
+  return {
+    kind: kind === "not-found" ? "unavailable" : kind,
+    detail: error.message,
+    retryAt: error instanceof GitHubError ? error.retryAt : void 0
+  };
+}
+var NOT_STARTED = /* @__PURE__ */ new Set(["requested", "pending"]);
+var NEVER_RAN = /* @__PURE__ */ new Set(["startup_failure", "action_required", "skipped"]);
+var billsNothing = (run) => run.run_attempt === 1 && (NOT_STARTED.has(run.status) || NEVER_RAN.has(run.conclusion ?? ""));
 async function gate(gh, input2) {
   const now = input2.now ?? Date.now();
   const onDefault = input2.branch === input2.defaultBranch;
   const limits = onDefault ? { ...input2.limits, pushesPerHour: Infinity, usdPerBranchPerDay: Infinity } : input2.limits;
-  const runs = await gh.runsSince(new Date(now - 24 * HOUR));
+  const repoOnly = { ...limits, pushesPerHour: Infinity, usdPerBranchPerDay: Infinity };
+  const { runs, truncated } = await gh.runsSince(new Date(now - 24 * HOUR));
   const mine = `${input2.headRepository}:${input2.branch}`.toLowerCase();
-  const onBranch = runs.filter((r) => branchKey(r).toLowerCase() === mine);
+  const isMine = (r) => branchKey(r).toLowerCase() === mine;
+  const onBranch = runs.filter(isMine);
   const shas = new Set(onBranch.filter((r) => Date.parse(r.created_at) > now - HOUR).map((r) => r.head_sha));
   shas.add(input2.sha);
   const usage = { branchPushesLastHour: shas.size, branchUsd: 0, repoUsd: 0 };
-  const check = () => overLimit(usage, limits);
-  let reason = check();
-  const ordered = [...onBranch, ...runs.filter((r) => !onBranch.includes(r))];
+  let override;
+  let lifted;
+  const check = async () => {
+    const repo = passedLimit(usage, repoOnly);
+    if (repo || override?.granted) return repo;
+    const branch = passedLimit(usage, limits);
+    if (!branch || !input2.override) return branch;
+    override ??= await input2.override().catch((e) => ({ granted: false, note: `The override could not be checked: ${e.message}` }));
+    if (!override.granted) return branch;
+    lifted = branch;
+    return void 0;
+  };
+  let over = await check();
+  const ordered = [...onBranch, ...runs.filter((r) => !isMine(r))];
   let budget = input2.maxJobRequests ?? DEFAULT_JOB_REQUESTS;
+  const chosen = budget === 0;
   let counted = 0;
   let stopped;
-  let warning;
+  let gap;
+  const guessed = /* @__PURE__ */ new Set();
   const takePage = () => {
     if (gh.rateLimitRemaining <= RATE_LIMIT_RESERVE) stopped = "Near the GitHub API rate limit.";
-    else if (budget === 0) stopped = "Job request budget reached.";
+    else if (budget === 0) stopped = chosen ? "max-job-requests is 0, so no jobs were read." : "Job request budget reached.";
     else {
       budget--;
       return true;
@@ -7623,115 +7787,278 @@ async function gate(gh, input2) {
     return false;
   };
   for (const run of ordered) {
-    if (reason || stopped) break;
-    for (let page = 1; !reason && takePage(); page++) {
+    if (over || stopped) break;
+    if (billsNothing(run)) {
+      counted++;
+      continue;
+    }
+    for (let page = 1; !over && takePage(); page++) {
       const result = await gh.jobPage(run.id, page).catch((error) => {
-        warning = error.message;
+        gap = jobsGap(error);
         stopped = "GitHub could not return all jobs.";
       });
       if (!result) break;
       const { jobs, more } = result;
-      const spent = jobs.reduce((s, j) => s + billJob(j, input2.publicRepo, now).usd, 0);
+      let spent = 0;
+      for (const job of jobs) {
+        const bill = billJob(job, input2.publicRepo, now);
+        spent += bill.usd;
+        if (bill.minutes > 0 && priceRunner(job.labels).guessed) guessed.add(job.labels.join(", "));
+      }
       usage.repoUsd += spent;
-      if (branchKey(run).toLowerCase() === mine) usage.branchUsd += spent;
-      reason = check();
+      if (isMine(run)) usage.branchUsd += spent;
+      over = await check();
       if (!more) {
         counted++;
         break;
       }
     }
   }
-  const partial = counted < runs.length ? `${stopped ?? "Counting stopped at the first limit."} Counted ${counted} of ${runs.length} runs in full. Costs are lower bounds.` : void 0;
-  return { usage, reason, limits, partial, warning };
+  const short = counted < runs.length;
+  const partial = short || truncated ? [
+    short ? stopped ?? "Counting stopped at the first limit." : "",
+    `Counted ${counted} of ${runs.length} runs in full.`,
+    truncated ? "GitHub lists at most 1,000 runs, so older ones may be missing." : "",
+    "Costs are lower bounds."
+  ].filter(Boolean).join(" ") : void 0;
+  if (!gap && partial && !over && !chosen) gap = { kind: "incomplete", detail: partial };
+  return { usage, over, override, lifted, partial, gap, guessed: [...guessed].sort(), limits };
+}
+
+// src/override.ts
+var OVERRIDE_HOURS = 24;
+var HOUR2 = 36e5;
+var WRITE = /* @__PURE__ */ new Set(["admin", "write"]);
+var hoursAgo = (ms) => {
+  const hours = Math.floor(ms / HOUR2);
+  return hours < 1 ? "less than an hour ago" : hours === 1 ? "an hour ago" : `${hours} hours ago`;
+};
+async function checkOverride(gh, pr, label, now = Date.now()) {
+  const name = `the "${label}" label`;
+  const wanted = label.toLowerCase();
+  const no = (why) => ({ granted: false, note: why });
+  const unreadable = (what, e) => no(`Could not check ${what}, so ${name} does not count: ${e.message}`);
+  let labels;
+  try {
+    labels = await gh.labels(pr);
+  } catch (e) {
+    return unreadable(`the labels of #${pr}`, e);
+  }
+  if (!labels.some((l) => l.toLowerCase() === wanted)) {
+    return no(`To run it anyway, someone with write access adds ${name} and re-runs this job. It counts for ${OVERRIDE_HOURS} hours.`);
+  }
+  let events;
+  try {
+    events = await gh.issueEvents(pr);
+  } catch (e) {
+    return unreadable(`who added ${name}`, e);
+  }
+  if (!events) return no(`#${pr} has too many events to find who added ${name}, so it does not count.`);
+  const last = events.findLast((e) => (e.event === "labeled" || e.event === "unlabeled") && e.label?.name.toLowerCase() === wanted);
+  if (last?.event !== "labeled") return no(`GitHub does not say who added ${name}, so it does not count.`);
+  const who = last.actor;
+  if (!who || who.type !== "User" || last.performed_via_github_app) {
+    const by = who ? `@${who.login}` : "an unknown account";
+    return no(`The "${label}" label was added by ${by} through a bot or an app, so it does not count. A person with write access has to add it.`);
+  }
+  const age = now - Date.parse(last.created_at);
+  if (Number.isNaN(age)) return no(`GitHub does not say when ${name} was added, so it does not count.`);
+  if (age > OVERRIDE_HOURS * HOUR2) {
+    return no(`@${who.login} added ${name} ${hoursAgo(age)}, and it counts for ${OVERRIDE_HOURS} hours. Remove it and add it again to let this through.`);
+  }
+  let permission;
+  try {
+    permission = await gh.permission(who.login);
+  } catch (e) {
+    return unreadable(`the access of @${who.login}`, e);
+  }
+  if (!WRITE.has(permission)) {
+    return no(`@${who.login} added ${name} but has ${permission} access, so it does not count. It needs write access.`);
+  }
+  return { granted: true, note: `@${who.login} added ${name} ${hoursAgo(Math.max(0, age))}.` };
 }
 
 // src/action.ts
+var DEFAULT_LABEL = "pushfuse-override";
 var env = process.env;
 var input = (name) => (env[`INPUT_${name.toUpperCase()}`] ?? "").trim();
 var escape = (s) => s.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
-function limit(name, fallback) {
+function number(name) {
   const raw = input(name);
-  if (!raw) return fallback;
+  if (!raw) return void 0;
   const n = Number(raw);
   if (!(n >= 0)) throw new ConfigError(`${name} should be a number, 0 or more`);
   return n;
 }
-function finish(result, publicRepo, note = "") {
-  const { usage, reason, limits } = result;
+function readInputs() {
+  const maxJobRequests = number("max-job-requests") ?? DEFAULT_JOB_REQUESTS;
+  if (!Number.isSafeInteger(maxJobRequests)) throw new ConfigError("max-job-requests should be a whole number, 0 or more");
+  const policy = input("failure-policy") || DEFAULT_FAILURE_POLICY;
+  if (!FAILURE_POLICIES.includes(policy)) {
+    throw new ConfigError(`failure-policy should be "open", "auto" or "closed", not "${policy}"`);
+  }
+  return {
+    limits: { pushesPerHour: number("pushes-per-hour"), usdPerBranchPerDay: number("usd-per-branch-per-day"), usdPerDay: number("usd-per-day") },
+    maxJobRequests,
+    failurePolicy: policy,
+    overrideLabel: input("override-label")
+  };
+}
+function tightest(a, b) {
+  return {
+    limits: {
+      pushesPerHour: Math.min(a.limits.pushesPerHour, b.limits.pushesPerHour),
+      usdPerBranchPerDay: Math.min(a.limits.usdPerBranchPerDay, b.limits.usdPerBranchPerDay),
+      usdPerDay: Math.min(a.limits.usdPerDay, b.limits.usdPerDay)
+    },
+    maxJobRequests: Math.max(a.maxJobRequests, b.maxJobRequests),
+    failurePolicy: stricter(a.failurePolicy, b.failurePolicy),
+    overrideLabel: stricterLabel(a.overrideLabel, b.overrideLabel)
+  };
+}
+function stricterLabel(a, b) {
+  if (a === "" || b === "") return "";
+  return a === b ? a : DEFAULT_LABEL;
+}
+function changed(a, b) {
+  const out = [];
+  if (a.limits.pushesPerHour !== b.limits.pushesPerHour) out.push("pushes-per-hour");
+  if (a.limits.usdPerBranchPerDay !== b.limits.usdPerBranchPerDay) out.push("usd-per-branch-per-day");
+  if (a.limits.usdPerDay !== b.limits.usdPerDay) out.push("usd-per-day");
+  if (a.maxJobRequests !== b.maxJobRequests) out.push("max-job-requests");
+  if (a.failurePolicy !== b.failurePolicy) out.push("failure-policy");
+  if (a.overrideLabel !== b.overrideLabel) out.push("override-label");
+  return out;
+}
+async function runsDefaultWorkflows(gh, defaultBranch, pr) {
+  if (!pr && defaultBranch && env.GITHUB_REF === `refs/heads/${defaultBranch}`) return true;
+  const sha = env.GITHUB_WORKFLOW_SHA || env.GITHUB_SHA;
+  if (!sha) return false;
+  try {
+    const [here, there] = await Promise.all([gh.folderId(".github", sha), gh.folderId(".github")]);
+    return here !== "" && here === there;
+  } catch {
+    return false;
+  }
+}
+var definedOnly = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== void 0));
+async function settle(gh, config, wanted, defaultBranch, pr) {
+  const guarded = { limits: config.limits, maxJobRequests: DEFAULT_JOB_REQUESTS, failurePolicy: DEFAULT_FAILURE_POLICY, overrideLabel: DEFAULT_LABEL };
+  const asked = { ...wanted, limits: { ...config.limits, ...definedOnly(wanted.limits) } };
+  const safe = tightest(asked, guarded);
+  const looser = changed(asked, safe);
+  if (looser.length === 0 || await runsDefaultWorkflows(gh, defaultBranch, pr)) return { settings: asked, notUsed: [] };
+  return { settings: safe, notUsed: looser };
+}
+function table(result, publicRepo) {
+  const { usage, limits } = result;
+  const cap = (n, format = String) => Number.isFinite(n) ? format(n) : "none";
   const rows = [
     "| | Used | Limit |",
     "|---|---:|---:|",
-    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${Number.isFinite(limits.pushesPerHour) ? limits.pushesPerHour : "none"} |`,
-    ...publicRepo ? [] : [
-      `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${Number.isFinite(limits.usdPerBranchPerDay) ? usd(limits.usdPerBranchPerDay) : "none"} |`,
-      `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`
-    ]
+    `| Pushes to this branch in an hour | ${usage.branchPushesLastHour} | ${cap(limits.pushesPerHour)} |`
   ];
-  const title = reason ? "Fuse blown" : "Fuse holds";
-  const partial = result.partial ? `
-
-${result.partial}` : "";
-  const text = `### ${title}
-
-${reason ? `Stopped because ${reason}.
-
-` : ""}${rows.join("\n")}${partial}${note ? `
-
-${note}` : ""}
-`;
-  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, text);
-  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${!!reason}
-partial=${!!result.partial}
+  if (!publicRepo || usage.repoUsd > 0) {
+    rows.push(
+      `| This branch in 24 hours | ${usd(usage.branchUsd)} | ${cap(limits.usdPerBranchPerDay, usd)} |`,
+      `| The repository in 24 hours | ${usd(usage.repoUsd)} | ${usd(limits.usdPerDay)} |`
+    );
+  }
+  return rows.join("\n");
+}
+function title({ verdict, code }) {
+  if (code === "settings") return "pushfuse settings";
+  if (code === "over-limit") return "Fuse blown";
+  if (verdict === "block") return "Stopped: pushfuse could not check";
+  return verdict === "warn" ? "Fuse not fully checked" : "Fuse holds";
+}
+function annotation({ verdict, code, message }, label) {
+  const text = escape(message);
+  if (code === "settings") return `::error title=pushfuse settings::${text}`;
+  if (code === "over-limit") return `::error title=Fuse blown::${text}`;
+  if (verdict === "block") return `::error title=pushfuse could not check::${text}`;
+  if (verdict === "warn") return `::warning title=pushfuse could not check::${text}`;
+  if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
+  return "Fuse holds.";
+}
+function report(decision, result, publicRepo, notes, label) {
+  const { verdict, code, message } = decision;
+  const parts = [`### ${title(decision)}`];
+  if (code !== "within-limits") parts.push(message);
+  if (result) parts.push(table(result, publicRepo));
+  if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
+  parts.push(...notes);
+  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join("\n\n")}
 `);
+  const partial = !result || !!result.partial;
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === "over-limit"}
+partial=${partial}
+decision=${verdict}
+reason=${code}
+`);
+  console.log(annotation(decision, label));
+  if (verdict === "block" || verdict === "require-approval") process.exitCode = 1;
+}
+function failureGap(error) {
+  if (!(error instanceof GitHubError)) return { kind: "unavailable", detail: `pushfuse failed: ${error.message}` };
+  const kind = error.kind === "not-found" ? "forbidden" : error.kind;
+  const need = kind === "forbidden" ? ' The job needs "actions: read", "contents: read" and "pull-requests: read".' : "";
+  return { kind, detail: `${error.message}${need}`, retryAt: error.retryAt };
 }
 async function main() {
-  const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
-  const slug = env.GITHUB_REPOSITORY;
-  const gh = new GitHub(slug, input("token"));
-  const file = await gh.file(CONFIG_FILE);
-  const config = file === void 0 ? DEFAULTS : parseConfig(file);
-  const limits = {
-    pushesPerHour: limit("pushes-per-hour", config.limits.pushesPerHour),
-    usdPerBranchPerDay: limit("usd-per-branch-per-day", config.limits.usdPerBranchPerDay),
-    usdPerDay: limit("usd-per-day", config.limits.usdPerDay)
-  };
-  const maxJobRequests = limit("max-job-requests", DEFAULT_JOB_REQUESTS);
-  if (!Number.isSafeInteger(maxJobRequests)) throw new ConfigError("max-job-requests should be a whole number, 0 or more");
-  const publicRepo = event.repository?.private === false;
-  const pr = event.pull_request;
-  const result = await gate(gh, {
-    branch: pr?.head.ref ?? env.GITHUB_REF_NAME,
-    headRepository: pr?.head.repo?.full_name ?? slug,
-    sha: pr?.head.sha ?? env.GITHUB_SHA,
-    limits,
-    maxJobRequests,
-    // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
-    defaultBranch: pr ? void 0 : event.repository?.default_branch,
-    publicRepo
-  });
-  const label = input("override-label");
-  if (result.reason && label && pr && (await gh.labels(pr.number)).includes(label)) {
-    console.log(`::warning title=pushfuse::${escape(`Over the limit (${result.reason}), but the "${label}" label lets it through.`)}`);
-    finish({ ...result, reason: void 0 }, publicRepo, `Over the limit, and let through by the \`${label}\` label.`);
-    return;
+  const wanted = readInputs();
+  let policy = stricter(wanted.failurePolicy, DEFAULT_FAILURE_POLICY);
+  let label = wanted.overrideLabel === "" ? "" : DEFAULT_LABEL;
+  let publicRepo = false;
+  let result;
+  let decision;
+  const notes = [];
+  try {
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+    const pr = event.pull_request;
+    const defaultBranch = event.repository?.default_branch;
+    publicRepo = event.repository?.private === false;
+    const slug = env.GITHUB_REPOSITORY;
+    const gh = new GitHub(slug, input("token"));
+    const file = await gh.file(CONFIG_FILE);
+    const config = file === void 0 ? DEFAULTS : parseConfig(file);
+    const { settings, notUsed } = await settle(gh, config, wanted, defaultBranch, !!pr);
+    if (notUsed.length) {
+      const note = `This run does not use the default branch's workflows, so inputs may only tighten what it sets. Not used: ${notUsed.join(", ")}.`;
+      console.log(`::notice title=pushfuse::${escape(note)}`);
+      notes.push(note);
+    }
+    policy = settings.failurePolicy;
+    label = settings.overrideLabel;
+    result = await gate(gh, {
+      branch: pr?.head.ref ?? env.GITHUB_REF_NAME,
+      // The fork of a pull request can be gone. Its runs then have no repository either, so match those.
+      headRepository: pr ? pr.head.repo?.full_name ?? "" : slug,
+      sha: pr?.head.sha ?? env.GITHUB_SHA,
+      limits: settings.limits,
+      maxJobRequests: settings.maxJobRequests,
+      // A pull request can come from a branch called "main" in a fork, and that one gets the full limits.
+      defaultBranch: pr ? void 0 : defaultBranch,
+      publicRepo,
+      override: pr && settings.overrideLabel ? () => checkOverride(gh, pr.number, settings.overrideLabel) : void 0
+    });
+    if (result.guessed.length) {
+      notes.push(`Priced as a guess: ${result.guessed.join(", ")}. GitHub's price list does not have these labels, so they cost what the smallest paid runner does, in public repositories too.`);
+    }
+    decision = decide({ ...result, canOverride: !!pr && !!label }, policy);
+    if (result.lifted && decision.code !== "override") notes.push(`The branch limits were lifted: ${result.override?.note}`);
+  } catch (e) {
+    if (e instanceof ConfigError) throw e;
+    decision = decide({ gap: failureGap(e), canOverride: false }, policy);
   }
-  finish(result, publicRepo);
-  if (result.reason) {
-    const help = label && pr ? ` To run it anyway, add the "${label}" label and re-run this job.` : "";
-    console.log(`::error title=Fuse blown::${escape(`Stopped because ${result.reason}.${help}`)}`);
-    process.exitCode = 1;
-  } else if (result.warning) console.log(`::warning title=pushfuse could not check::${escape(result.warning)}`);
-  else console.log("Fuse holds.");
+  report(decision, result, publicRepo, notes, label);
 }
 try {
   await main();
 } catch (e) {
-  const message = escape(e.message);
-  if (e instanceof ConfigError) {
-    console.log(`::error title=pushfuse settings::${message}`);
-    process.exitCode = 1;
-  } else {
-    console.log(`::warning title=pushfuse could not check::${message}`);
-    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, "blown=false\npartial=true\n");
+  if (e instanceof ConfigError) report({ verdict: "block", code: "settings", message: e.message }, void 0, false, [], "");
+  else {
+    console.log(`::error title=pushfuse failed::${escape(e.message)}`);
+    if (input("failure-policy") === "closed") process.exitCode = 1;
   }
 }

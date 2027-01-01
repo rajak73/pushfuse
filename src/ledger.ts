@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Durations } from './estimate.ts';
@@ -27,8 +28,11 @@ export type Entry = PushEntry | { type: 'reset'; at: number };
 /** The pushes made from this clone, kept inside `.git` so they never reach the repository. */
 export class Ledger {
   readonly dir: string;
-  constructor(dir: string) {
+  /** A lock older than this belongs to a push check that died, and may be taken over. */
+  private readonly staleLock: number;
+  constructor(dir: string, options: { staleLockMs?: number } = {}) {
     this.dir = dir;
+    this.staleLock = options.staleLockMs ?? STALE_LOCK;
   }
 
   read(): Entry[] {
@@ -50,8 +54,14 @@ export class Ledger {
   append(entry: Entry): void {
     const entries = [...this.read().filter((e) => e.at > entry.at - KEEP), entry];
     const path = join(this.dir, 'ledger.jsonl');
-    writeFileSync(`${path}.tmp`, entries.map((e) => `${JSON.stringify(e)}\n`).join(''));
-    renameSync(`${path}.tmp`, path);
+    // A name of its own, so two writers can never rename each other's half-written file into place.
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, entries.map((e) => `${JSON.stringify(e)}\n`).join(''));
+      renameSync(tmp, path);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
   }
 
   /** Pushes that count towards the limits: the last 24 hours, starting again after a reset. */
@@ -61,28 +71,38 @@ export class Ledger {
     return entries.filter((e): e is PushEntry => e.type === 'push' && e.at > now - DAY && e.at > reset);
   }
 
-  /** Run `fn` while no other push from this clone is being checked. */
+  /**
+   * Run `fn` while no other push from this clone is being checked. The lock file holds a token of its own,
+   * so a check only ever removes the lock it took. Taking over a stale lock needs a second lock first, so
+   * two waiters can never both decide it is stale and remove the lock one of them has just taken.
+   */
   async locked<T>(fn: () => T): Promise<T> {
     mkdirSync(this.dir, { recursive: true });
     const lock = join(this.dir, 'lock');
-    for (;;) {
-      try {
-        closeSync(openSync(lock, 'wx'));
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-        try {
-          if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK) rmSync(lock, { force: true });
-        } catch {
-          // The other push finished between the two calls.
-        }
-        await new Promise((r) => setTimeout(r, 25));
-      }
+    const token = `${process.pid} ${randomUUID()}`;
+    while (!create(lock, token)) {
+      this.breakIfStale(lock);
+      await new Promise((r) => setTimeout(r, 25));
     }
     try {
       return fn();
     } finally {
-      rmSync(lock, { force: true });
+      // Another check may have taken the lock over, if this one took longer than staleLockMs. Leave that one alone.
+      if (contents(lock) === token) rmSync(lock, { force: true });
+    }
+  }
+
+  private breakIfStale(lock: string): void {
+    const breaker = `${lock}.break`;
+    if (!create(breaker, String(process.pid))) {
+      // A waiter that died while breaking leaves this behind. It is held for an instant, so a stale one is dead.
+      if (age(breaker) > this.staleLock) rmSync(breaker, { force: true });
+      return;
+    }
+    try {
+      if (age(lock) > this.staleLock) rmSync(lock, { force: true });
+    } finally {
+      rmSync(breaker, { force: true });
     }
   }
 
@@ -102,3 +122,37 @@ export class Ledger {
 }
 
 export const withinHour = (e: PushEntry, now: number): boolean => e.at > now - HOUR;
+
+/** Create the file with this content, or return false when it is already there. */
+function create(path: string, content: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, 'wx');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw e;
+  }
+  try {
+    writeFileSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+  return true;
+}
+
+function contents(path: string): string | undefined {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** Milliseconds since the file last changed, or 0 when it is gone, because then there is nothing to break. */
+function age(path: string): number {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}

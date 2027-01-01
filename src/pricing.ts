@@ -30,7 +30,7 @@ export interface Runner {
 const HOSTED_DEFAULT_TIMEOUT = 360;
 const SLIM_TIMEOUT = 15;
 
-/** Work out what a `runs-on` value costs. Unknown labels are priced as 2-core Linux and marked as a guess. */
+/** Work out what a `runs-on` value costs. Unknown labels are priced as 2-core Linux, marked as a guess, and never free. */
 export function priceRunner(labels: string[]): Runner {
   const label = labels.join(', ') || 'unknown';
   const all = labels.map((l) => l.toLowerCase());
@@ -57,6 +57,8 @@ export function priceRunner(labels: string[]): Runner {
   if (/^ubuntu-(latest|\d\d\.\d\d)$/.test(l)) return { ...base, usdPerMinute: 0.006 };
   if (/^ubuntu-\d\d\.\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 0.005 };
   if (/^windows-(latest|20\d\d)$/.test(l)) return { ...base, usdPerMinute: 0.01 };
+  // The standard 2-core Windows ARM runner costs $0.010 a minute on the price list, more than the 2-core Windows
+  // ARM larger runner at $0.008 in WINDOWS_ARM. Both figures are GitHub's own, so the difference is not a mistake.
   if (/^windows-\d\d-arm$/.test(l)) return { ...base, usdPerMinute: 0.01 };
 
   // Larger runners have names chosen by the organisation, usually with the core count in them.
@@ -67,7 +69,10 @@ export function priceRunner(labels: string[]): Runner {
     const usd = table[cores];
     if (usd !== undefined) return { ...base, usdPerMinute: usd, standard: false, guessed: true };
   }
-  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 0.006, guessed: true };
+  // A name we do not know is a larger runner or one GitHub does not host, never a standard runner, because
+  // GitHub names those itself. Price it as the smallest paid runner and say it is a guess, and never as free
+  // in a public repository, where only standard runners cost nothing. Jobs that name self-hosted cost $0 above.
+  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 0.006, standard: false, guessed: true };
 }
 
 /** GitHub rounds every job up to a whole minute. */

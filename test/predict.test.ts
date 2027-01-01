@@ -56,6 +56,20 @@ test('a job can look at how the jobs before it ended', () => {
   assert.deepEqual(ids(jobs), ['report']);
 });
 
+test('a job is skipped when any job above it was, not only the jobs it names', () => {
+  // Checked on GitHub: deploy was skipped, notify ran, after was skipped and checked ran.
+  const chain = (deploy: string) =>
+    run(deploy + job('notify', 'needs: deploy\n    if: always()') + job('after', 'needs: notify') + job('checked', 'needs: notify\n    if: ${{ !cancelled() }}'));
+  assert.deepEqual(ids(chain(job('deploy', "if: github.event_name == 'push'"))), ['notify', 'checked']);
+  assert.deepEqual(ids(chain(job('changes') + job('deploy', 'needs: changes\n    if: needs.changes.outputs.code'))), [
+    'changes',
+    'deploy?',
+    'notify',
+    'after?',
+    'checked',
+  ]);
+});
+
 test('knows that a person pushes and not a bot, but not which person', () => {
   assert.deepEqual(ids(run(job('a', "if: github.actor == 'dependabot[bot]'") + job('b', "if: github.actor != 'dependabot[bot]'"))), ['b']);
   assert.deepEqual(ids(run(job('a', "if: contains(join(github.event.pull_request.labels.*.name, ','), 'full')") + job('b', 'if: "!github.event.pull_request.draft"'))), ['b']);

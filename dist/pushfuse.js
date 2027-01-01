@@ -3697,8 +3697,8 @@ var require_Document = __commonJS({
         return stringifyDocument.stringifyDocument(this, options);
       }
     };
-    function assertCollection(contents) {
-      if (identity.isCollection(contents))
+    function assertCollection(contents2) {
+      if (identity.isCollection(contents2))
         return true;
       throw new Error("Expected a YAML collection as document contents");
     }
@@ -7469,7 +7469,7 @@ function priceRunner(labels) {
     const usd2 = table2[cores];
     if (usd2 !== void 0) return { ...base, usdPerMinute: usd2, standard: false, guessed: true };
   }
-  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 6e-3, guessed: true };
+  return { ...base, usdPerMinute: /windows/.test(l) ? 0.01 : 6e-3, standard: false, guessed: true };
 }
 var billedMinutes = (minutes) => minutes <= 0 ? 0 : Math.max(1, Math.ceil(minutes));
 
@@ -8252,11 +8252,35 @@ var originSlug = (cwd2) => parseSlug(tryGit(cwd2, "remote", "get-url", "origin")
 import { execFileSync as execFileSync2 } from "node:child_process";
 var GitHubError = class extends Error {
   status;
-  constructor(status, message) {
+  kind;
+  /** When GitHub said to try again, in milliseconds since 1970. */
+  retryAt;
+  constructor(status, message, kind = kindOf(status), retryAt) {
     super(message);
     this.status = status;
+    this.kind = kind;
+    this.retryAt = retryAt;
   }
 };
+var kindOf = (status) => status === 401 || status === 403 ? "forbidden" : status === 404 ? "not-found" : status === 429 ? "rate-limited" : "unavailable";
+var TIMEOUT = 2e4;
+var RETRY_DELAY = 1e3;
+var MAX_RETRY_WAIT = 1e4;
+var SECONDARY_WAIT = 6e4;
+var MAX_RUN_PAGES = 10;
+var sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+var clock = (ms) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+function wholeNumber(header) {
+  return header !== null && /^\d+$/.test(header.trim()) ? Number(header) : void 0;
+}
+async function messageOf(res) {
+  try {
+    const body = await res.json();
+    return typeof body.message === "string" ? body.message.slice(0, 300) : "";
+  } catch {
+    return "";
+  }
+}
 function findToken(env) {
   if (env.GITHUB_TOKEN || env.GH_TOKEN) return env.GITHUB_TOKEN || env.GH_TOKEN;
   try {
@@ -8270,33 +8294,88 @@ var GitHub = class {
   token;
   base;
   remaining = Infinity;
+  reset;
+  /** Requests left for this token, as GitHub last said. Never more than the last answer, minus what was used since. */
   get rateLimitRemaining() {
     return this.remaining;
+  }
+  /** When the rate limit starts again, in milliseconds since 1970, once GitHub has said. */
+  get rateLimitReset() {
+    return this.reset;
   }
   constructor(slug, token, base = process.env.GITHUB_API_URL ?? "https://api.github.com") {
     this.slug = slug;
     this.token = token;
     this.base = base.replace(/\/$/, "");
   }
+  /**
+   * One request, tried a second time after a server error, a dropped connection or a short secondary rate limit.
+   * Anything else that is not a success throws a GitHubError that says what kind of failure it was.
+   */
   async request(path, init = {}) {
-    const res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
-      method: init.method ?? "GET",
-      headers: {
-        accept: init.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
-        "user-agent": "pushfuse",
-        "x-github-api-version": "2022-11-28",
-        ...this.token ? { authorization: `Bearer ${this.token}` } : {}
-      },
-      signal: AbortSignal.timeout(2e4)
-    });
-    const left = res.headers.get("x-ratelimit-remaining");
-    this.remaining = Math.min(this.remaining - 1, left && /^\d+$/.test(left) ? Number(left) : Infinity);
-    if (!res.ok) {
-      await res.body?.cancel();
-      const hint = res.status === 404 || res.status === 401 || res.status === 403 ? " (check that the token can read this repository)" : "";
-      throw new GitHubError(res.status, `GitHub answered ${res.status} for ${this.slug}${path.split("?")[0]}${hint}`);
+    const where = `${this.slug}${path.split("?")[0]}`;
+    for (let attempt = 1; ; attempt++) {
+      let res;
+      try {
+        res = await fetch(`${this.base}/repos/${this.slug}${path}`, {
+          method: init.method ?? "GET",
+          headers: {
+            accept: init.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
+            "user-agent": "pushfuse",
+            "x-github-api-version": "2022-11-28",
+            ...this.token ? { authorization: `Bearer ${this.token}` } : {}
+          },
+          signal: AbortSignal.timeout(TIMEOUT)
+        });
+      } catch (e) {
+        if (attempt === 1) {
+          await sleep(RETRY_DELAY);
+          continue;
+        }
+        const why = e.name === "TimeoutError" ? `no answer in ${TIMEOUT / 1e3} seconds` : e.message;
+        throw new GitHubError(0, `Could not reach GitHub for ${where}: ${why}`, "unavailable");
+      }
+      this.track(res.headers);
+      if (res.ok) return res;
+      const { error, retryIn } = await this.failure(res, where);
+      if (attempt === 1 && retryIn !== void 0) {
+        await sleep(retryIn);
+        continue;
+      }
+      throw error;
     }
-    return res;
+  }
+  track(headers) {
+    const left = wholeNumber(headers.get("x-ratelimit-remaining"));
+    this.remaining = Math.min(this.remaining - 1, left ?? Infinity);
+    const reset = wholeNumber(headers.get("x-ratelimit-reset"));
+    if (reset !== void 0) this.reset = reset * 1e3;
+  }
+  /** Tell a used-up rate limit from a missing permission. GitHub answers 403 or 429 for both. */
+  async failure(res, where) {
+    const { status } = res;
+    let message = "";
+    if (status === 403 || status === 429) message = await messageOf(res);
+    else await res.body?.cancel();
+    const retryAfter = wholeNumber(res.headers.get("retry-after"));
+    const primary = (status === 403 || status === 429) && wholeNumber(res.headers.get("x-ratelimit-remaining")) === 0;
+    const secondary = !primary && (status === 429 || status === 403 && (retryAfter !== void 0 || /rate limit/i.test(message)));
+    const prefix = `GitHub answered ${status} for ${where}`;
+    if (primary || secondary) {
+      const now = Date.now();
+      const retryAt = retryAfter !== void 0 ? now + retryAfter * 1e3 : primary ? this.reset : now + SECONDARY_WAIT;
+      const until = retryAt === void 0 ? "" : ` until ${clock(retryAt)}`;
+      const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
+      const error = new GitHubError(status, `${prefix}: ${what}`, "rate-limited", retryAt);
+      const wait = secondary && retryAfter !== void 0 ? retryAfter * 1e3 : void 0;
+      return { error, retryIn: wait !== void 0 && wait <= MAX_RETRY_WAIT ? wait : void 0 };
+    }
+    if (status === 401) return { error: new GitHubError(status, `${prefix}: the token was not accepted`) };
+    if (status === 403 || status === 404) {
+      const said = message ? `: ${message.replace(/\.?$/, ".")}` : ".";
+      return { error: new GitHubError(status, `${prefix}${said} Check that the token can read this repository.`) };
+    }
+    return { error: new GitHubError(status, prefix), retryIn: status >= 500 ? RETRY_DELAY : void 0 };
   }
   async json(path) {
     return (await this.request(path)).json();
@@ -8308,14 +8387,14 @@ var GitHub = class {
   async runsSince(since, filter = {}) {
     const query = new URLSearchParams({ per_page: "100", created: `>=${since.toISOString().slice(0, 19)}Z` });
     if (filter.branch) query.set("branch", filter.branch);
-    const out = [];
-    for (let page = 1; page <= 10; page++) {
+    const byId = /* @__PURE__ */ new Map();
+    for (let page = 1; page <= MAX_RUN_PAGES; page++) {
       query.set("page", String(page));
       const { workflow_runs: runs } = await this.json(`/actions/runs?${query}`);
-      out.push(...runs);
-      if (runs.length < 100) break;
+      for (const run of runs) if (!byId.has(run.id)) byId.set(run.id, run);
+      if (runs.length < 100) return { runs: [...byId.values()], truncated: false };
     }
-    return out;
+    return { runs: [...byId.values()], truncated: true };
   }
   /**
    * Every run that has not finished. GitHub's status filter lags: a run on its way from queued to running can be
@@ -8355,6 +8434,35 @@ var GitHub = class {
   }
   async labels(issue) {
     return (await this.json(`/issues/${issue}/labels?per_page=100`)).map((l) => l.name);
+  }
+  /** Oldest first, or undefined when there are more than we read, because then the newest are missing. */
+  async issueEvents(issue, maxPages = 10) {
+    const out = [];
+    for (let page = 1; page <= maxPages; page++) {
+      const events = await this.json(`/issues/${issue}/events?per_page=100&page=${page}`);
+      out.push(...events);
+      if (events.length < 100) return out;
+    }
+    return void 0;
+  }
+  /** "admin", "write", "read" or "none". GitHub reports the maintain role as "write" and triage as "read". */
+  async permission(login) {
+    return (await this.json(`/collaborators/${encodeURIComponent(login)}/permission`)).permission;
+  }
+  /**
+   * What a folder holds at a commit, or on the default branch without one. Folders carry the SHA of their whole
+   * tree, so two equal answers mean every file below is the same. Empty when there is no such folder.
+   */
+  async folderId(path, ref) {
+    try {
+      const entries = await this.json(
+        `/contents/${path}${ref ? `?ref=${encodeURIComponent(ref)}` : ""}`
+      );
+      return Array.isArray(entries) ? entries.map((e) => `${e.type} ${e.path} ${e.sha}`).sort().join("\n") : entries.sha;
+    } catch (e) {
+      if (e instanceof GitHubError && e.kind === "not-found") return "";
+      throw e;
+    }
   }
   /** A file on the default branch, or undefined when there is none. */
   async file(path) {
@@ -8483,6 +8591,7 @@ import { chmodSync, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirS
 import { dirname, isAbsolute, join as join4, relative, resolve as resolve3 } from "node:path";
 
 // src/ledger.ts
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join as join2 } from "node:path";
 var HOUR = 36e5;
@@ -8492,8 +8601,11 @@ var KEEP = 7 * DAY;
 var STALE_LOCK = 1e4;
 var Ledger = class {
   dir;
-  constructor(dir) {
+  /** A lock older than this belongs to a push check that died, and may be taken over. */
+  staleLock;
+  constructor(dir, options = {}) {
     this.dir = dir;
+    this.staleLock = options.staleLockMs ?? STALE_LOCK;
   }
   read() {
     let text;
@@ -8513,9 +8625,14 @@ var Ledger = class {
   append(entry) {
     const entries = [...this.read().filter((e) => e.at > entry.at - KEEP), entry];
     const path = join2(this.dir, "ledger.jsonl");
-    writeFileSync(`${path}.tmp`, entries.map((e) => `${JSON.stringify(e)}
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, entries.map((e) => `${JSON.stringify(e)}
 `).join(""));
-    renameSync(`${path}.tmp`, path);
+      renameSync(tmp, path);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
   }
   /** Pushes that count towards the limits: the last 24 hours, starting again after a reset. */
   recent(now) {
@@ -8523,27 +8640,35 @@ var Ledger = class {
     const reset = Math.max(0, ...entries.filter((e) => e.type === "reset").map((e) => e.at));
     return entries.filter((e) => e.type === "push" && e.at > now - DAY && e.at > reset);
   }
-  /** Run `fn` while no other push from this clone is being checked. */
+  /**
+   * Run `fn` while no other push from this clone is being checked. The lock file holds a token of its own,
+   * so a check only ever removes the lock it took. Taking over a stale lock needs a second lock first, so
+   * two waiters can never both decide it is stale and remove the lock one of them has just taken.
+   */
   async locked(fn) {
     mkdirSync(this.dir, { recursive: true });
     const lock = join2(this.dir, "lock");
-    for (; ; ) {
-      try {
-        closeSync(openSync(lock, "wx"));
-        break;
-      } catch (e) {
-        if (e.code !== "EEXIST") throw e;
-        try {
-          if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK) rmSync(lock, { force: true });
-        } catch {
-        }
-        await new Promise((r) => setTimeout(r, 25));
-      }
+    const token = `${process.pid} ${randomUUID()}`;
+    while (!create(lock, token)) {
+      this.breakIfStale(lock);
+      await new Promise((r) => setTimeout(r, 25));
     }
     try {
       return fn();
     } finally {
-      rmSync(lock, { force: true });
+      if (contents(lock) === token) rmSync(lock, { force: true });
+    }
+  }
+  breakIfStale(lock) {
+    const breaker = `${lock}.break`;
+    if (!create(breaker, String(process.pid))) {
+      if (age(breaker) > this.staleLock) rmSync(breaker, { force: true });
+      return;
+    }
+    try {
+      if (age(lock) > this.staleLock) rmSync(lock, { force: true });
+    } finally {
+      rmSync(breaker, { force: true });
     }
   }
   durations() {
@@ -8560,21 +8685,51 @@ var Ledger = class {
   }
 };
 var withinHour = (e, now) => e.at > now - HOUR;
+function create(path, content) {
+  let fd;
+  try {
+    fd = openSync(path, "wx");
+  } catch (e) {
+    if (e.code === "EEXIST") return false;
+    throw e;
+  }
+  try {
+    writeFileSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+  return true;
+}
+function contents(path) {
+  try {
+    return readFileSync2(path, "utf8");
+  } catch {
+    return void 0;
+  }
+}
+function age(path) {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
 
 // src/limits.ts
 var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-function overLimit(u, limits) {
+function passedLimit(u, limits) {
   if (u.branchPushesLastHour > limits.pushesPerHour) {
-    return `this would be push ${u.branchPushesLastHour} to the branch in an hour, and the limit is ${limits.pushesPerHour}`;
+    return { scope: "branch", reason: `this would be push ${u.branchPushesLastHour} to the branch in an hour, and the limit is ${limits.pushesPerHour}` };
   }
   if (u.branchUsd > limits.usdPerBranchPerDay) {
-    return `this branch would reach ${usd(u.branchUsd)} in 24 hours, and the limit is ${usd(limits.usdPerBranchPerDay)}`;
+    return { scope: "branch", reason: `this branch would reach ${usd(u.branchUsd)} in 24 hours, and the limit is ${usd(limits.usdPerBranchPerDay)}` };
   }
   if (u.repoUsd > limits.usdPerDay) {
-    return `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}`;
+    return { scope: "repo", reason: `this repository would reach ${usd(u.repoUsd)} in 24 hours, and the limit is ${usd(limits.usdPerDay)}` };
   }
   return void 0;
 }
+var overLimit = (u, limits) => passedLimit(u, limits)?.reason;
 
 // src/repo.ts
 import { readFileSync as readFileSync3, readdirSync } from "node:fs";
@@ -8797,7 +8952,7 @@ async function fetchCalled(repo, o) {
 
 // src/report.ts
 async function fetchHistory(gh, since, maxRuns = 1e3) {
-  const runs = (await gh.runsSince(since)).slice(0, maxRuns);
+  const runs = (await gh.runsSince(since)).runs.slice(0, maxRuns);
   return mapLimit(runs, 10, async (run) => ({ run, jobs: await gh.jobs(run.id) }));
 }
 var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ?? ""}`;

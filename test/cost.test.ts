@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PRICE_LIST, priceRunner } from '../src/pricing.ts';
+import { type RunWithJobs, buildReport, jobCosts, reportCsv } from '../src/report.ts';
 import { basis, sourceNote } from '../src/sources.ts';
-import { cli, fakeGitHub, makeJob, makeRun, routes, runAction, tempDir, write } from './helpers.ts';
+import { NOW, cli, fakeGitHub, makeJob, makeRun, routes, runAction, tempDir, write } from './helpers.ts';
 
 const SIZES = [1, 2, 4, 8, 16, 32, 64, 96];
 
@@ -58,6 +59,118 @@ test('every cost names its source, and only our own figures name a price list', 
     `Dollars are measured: how long the jobs GitHub ran took, at GitHub's list prices of ${PRICE_LIST.version}, before the usage your plan includes.`,
   );
   assert.equal(sourceNote('invoiced'), "Invoiced dollars come from GitHub's billing usage report.");
+});
+
+/** Cells as a spreadsheet reads them, after RFC 4180 quoting. */
+function parseCsv(text: string): string[][] {
+  assert.ok(text.endsWith('\n') && !text.includes('\r\n'), 'lines end with a bare newline, the last one too');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (c === '"') quoted = false;
+      else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ',' || c === '\n') {
+      row.push(cell);
+      cell = '';
+      if (c === '\n') {
+        rows.push(row);
+        row = [];
+      }
+    } else cell += c;
+  }
+  return rows;
+}
+
+const COLUMNS = [
+  'started_at', 'repository', 'workflow', 'workflow_path', 'run_id', 'run_attempt', 'event', 'branch', 'head_repository', 'actor',
+  'job', 'runner', 'minutes', 'usd', 'outdated_minutes', 'outdated_usd', 'source', 'prices',
+];
+
+const records = (csv: string): Record<string, string>[] => {
+  const [header, ...rows] = parseCsv(csv);
+  assert.deepEqual(header, COLUMNS);
+  for (const row of rows) assert.equal(row.length, COLUMNS.length, row.join('|'));
+  return rows.map((row) => Object.fromEntries(COLUMNS.map((name, i) => [name, row[i]!])));
+};
+
+const add = (rows: Record<string, string>[], column: string): number => rows.reduce((s, r) => s + Number(r[column]), 0);
+
+const history = (): RunWithJobs[] => [
+  // Replaced 5 minutes into its 20 by run 2, so 15 minutes were for nothing.
+  { run: makeRun(1, 60, { name: 'Build, "fast"' }), jobs: [makeJob(60, 20), makeJob(60, 0, { conclusion: 'skipped' })] },
+  { run: makeRun(2, 55), jobs: [makeJob(55, 9.2, { labels: ['macos-latest'] })] },
+  { run: makeRun(3, 50, { head_branch: '=HYPERLINK("https://example.com")', run_attempt: 2 }), jobs: [makeJob(50, 3, { name: '-lint' })] },
+  // Self-hosted and never-started jobs are not billed, so they get no line.
+  { run: makeRun(4, 40, { head_branch: 'main', event: 'schedule', name: 'Nightly' }), jobs: [makeJob(40, 2, { labels: ['self-hosted'] })] },
+  { run: makeRun(5, 30, { head_branch: 'other' }), jobs: [makeJob(30, 1, { status: 'queued', started_at: null })] },
+];
+
+test('the CSV has a line per billed job, and its columns add up to the report', () => {
+  const report = buildReport(history(), false, NOW);
+  const rows = records(reportCsv(jobCosts(history(), false, NOW), 'me/app'));
+  assert.deepEqual(rows.map((r) => [r.run_id, r.minutes]), [['1', '20'], ['2', '10'], ['3', '3']]);
+  assert.equal(add(rows, 'minutes'), report.total.minutes);
+  assert.equal(add(rows, 'outdated_minutes'), report.outdated.minutes);
+  assert.equal(Math.round(add(rows, 'usd') * 100), Math.round(report.total.usd * 100));
+  assert.equal(Math.round(add(rows, 'outdated_usd') * 100), Math.round(report.outdated.usd * 100));
+  assert.deepEqual(rows[1], {
+    started_at: makeJob(55, 9.2).started_at,
+    repository: 'me/app',
+    workflow: 'CI',
+    workflow_path: '.github/workflows/ci.yml',
+    run_id: '2',
+    run_attempt: '1',
+    event: 'push',
+    branch: 'feature/x',
+    head_repository: 'me/app',
+    actor: 'bot',
+    job: 'test',
+    runner: 'macos-latest',
+    minutes: '10',
+    usd: '0.62',
+    outdated_minutes: '0',
+    outdated_usd: '0',
+    source: 'measured',
+    prices: PRICE_LIST.version,
+  });
+  assert.equal(rows[0]!.workflow, 'Build, "fast"');
+  assert.equal(rows[0]!.outdated_minutes, '15');
+  assert.equal(rows[2]!.run_attempt, '2');
+});
+
+test('a CSV cell that a spreadsheet would run as a formula stays text', () => {
+  const names = ['=1+2', '+1', '-1', '@SUM(A1)', '\tx', '\rx', 'a,b', 'say "hi"', 'plain'];
+  const jobs = names.map((name) => makeJob(10, 1, { name }));
+  const csv = reportCsv(jobCosts([{ run: makeRun(1, 10, { head_branch: '@main' }), jobs }], false, NOW), 'me/app');
+  assert.match(csv, /,"say ""hi""",/);
+  const rows = records(csv);
+  assert.deepEqual(rows.map((r) => r.job), ["'=1+2", "'+1", "'-1", "'@SUM(A1)", "'\tx", "'\rx", 'a,b', 'say "hi"', 'plain']);
+  assert.equal(rows[0]!.branch, "'@main");
+});
+
+test('report --csv adds up to report --json, and the two do not mix', async (t) => {
+  const { url } = await fakeGitHub(t, routes(history().map((h) => h.run), Object.fromEntries(history().map((h) => [h.run.id, h.jobs]))));
+  const env = { GITHUB_API_URL: url, GITHUB_TOKEN: 't' };
+  const dir = tempDir(t);
+  const csv = await cli(['report', '--repo', 'me/app', '--csv'], dir, env);
+  assert.equal(csv.code, 0, csv.err);
+  const report = JSON.parse((await cli(['report', '--repo', 'me/app', '--json'], dir, env)).out);
+  const rows = records(csv.out);
+  assert.equal(rows.length, 3);
+  assert.equal(add(rows, 'minutes'), report.total.minutes);
+  assert.equal(Math.round(add(rows, 'usd') * 100), Math.round(report.total.usd * 100));
+
+  const both = await cli(['report', '--repo', 'me/app', '--csv', '--json'], dir, env);
+  assert.equal(both.code, 2);
+  assert.match(both.err, /choose --json or --csv, not both/);
 });
 
 test('report says its dollars are measured, and from which price list', async (t) => {

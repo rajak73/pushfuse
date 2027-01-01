@@ -17,7 +17,7 @@ import { usd } from './limits.ts';
 import { PRICE_LIST } from './pricing.ts';
 import { type RemoteRepo, fetchRepo, readSlug } from './remote.ts';
 import { loadRepo } from './repo.ts';
-import { type Line, buildReport, fetchHistory } from './report.ts';
+import { type Line, buildReport, fetchHistory, jobCosts, reportCsv } from './report.ts';
 import { type Finding, countJobs, scan } from './scan.ts';
 import { basis, sourceNote } from './sources.ts';
 import { SELF, bold, clip, dim, green, red, table, yellow } from './ui.ts';
@@ -50,6 +50,7 @@ Options
   --public            scan: price standard runners at $0, as GitHub does for public repositories
   --yes               stop: really cancel. init: do it without asking
   --json              scan, report: print JSON
+  --csv               report: print one line per billed job, for a spreadsheet
 
 Exit codes
   0  done
@@ -78,6 +79,7 @@ function parse() {
         public: { type: 'boolean' },
         yes: { type: 'boolean' },
         json: { type: 'boolean' },
+        csv: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' },
       },
@@ -390,6 +392,7 @@ function client(): { gh: GitHub; slug: string } {
 }
 
 async function runReport(): Promise<void> {
+  if (opt.json && opt.csv) throw new UserError('choose --json or --csv, not both');
   const { gh, slug } = client();
   const days = number('days', 7);
   const now = Date.now();
@@ -398,6 +401,10 @@ async function runReport(): Promise<void> {
   // Public repositories are not billed, so show what the same runs would cost in a private one.
   const r = buildReport(history, false, now);
   if (inGit() && slug === originSlug(cwd)) ledger().saveDurations(learnDurations(history));
+  if (opt.csv) {
+    process.stdout.write(reportCsv(jobCosts(history, false, now), slug));
+    return;
+  }
   if (opt.json) {
     print(JSON.stringify({ repository: slug, days, publicRepo, cost: basis('measured'), ...r }, null, 2));
     return;

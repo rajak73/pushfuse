@@ -1,0 +1,71 @@
+// The PushFuse server's data. Every row that belongs to a customer carries org_id, and money is stored as whole
+// micro-dollars in BIGINT columns, never as floating point.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  importFileExtension = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum AccountKind {
+  user
+  org
+}
+
+/// A GitHub account, a user or an organization, that installed the GitHub App. It pays for the minutes.
+model Org {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  githubAccountId BigInt         @unique @map("github_account_id")
+  login           String
+  kind            AccountKind
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  installations   Installation[]
+  repositories    Repository[]
+
+  @@map("org")
+}
+
+/// The GitHub App on one account, kept in step by the installation webhooks.
+model Installation {
+  id                   String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId                String       @map("org_id") @db.Uuid
+  org                  Org          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  githubInstallationId BigInt       @unique @map("github_installation_id")
+  /// What the account granted, as GitHub sends it: {"actions": "read", ...}.
+  permissions          Json         @default("{}")
+  suspendedAt          DateTime?    @map("suspended_at") @db.Timestamptz(3)
+  /// Set when the account uninstalled the App. Its data stays until it is deleted on purpose.
+  removedAt            DateTime?    @map("removed_at") @db.Timestamptz(3)
+  createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  repositories         Repository[]
+
+  @@index([orgId])
+  @@map("installation")
+}
+
+/// A repository the App can see.
+model Repository {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String        @map("org_id") @db.Uuid
+  org            Org           @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  installationId String?       @map("installation_id") @db.Uuid
+  installation   Installation? @relation(fields: [installationId], references: [id], onDelete: SetNull)
+  githubRepoId   BigInt        @unique @map("github_repo_id")
+  fullName       String        @map("full_name")
+  private        Boolean
+  /// Unknown until a webhook that carries the whole repository arrives.
+  defaultBranch  String?       @map("default_branch")
+  /// Set when the repository was taken out of the installation.
+  removedAt      DateTime?     @map("removed_at") @db.Timestamptz(3)
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([orgId])
+  @@map("repository")
+}

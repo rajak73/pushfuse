@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { ConfigError, loadConfig } from '../src/config.ts';
+import { API_ROOT, testApp, testDatabase } from './helpers.ts';
+
+test('the health check answers without asking the database', async (t) => {
+  const { app } = await testApp(t);
+  const res = await app.inject({ method: 'GET', url: '/v1/health' });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.json(), { status: 'ok' });
+});
+
+test('errors leave as application/problem+json, and say nothing about the server', async (t) => {
+  const { app } = await testApp(t);
+  app.get('/v1/boom', async () => {
+    throw new Error('password=hunter2 at db.internal:5432');
+  });
+
+  const missing = await app.inject({ method: 'GET', url: '/v1/nothing?token=abc' });
+  assert.equal(missing.statusCode, 404);
+  assert.match(missing.headers['content-type'] as string, /^application\/problem\+json/);
+  assert.deepEqual(missing.json(), { type: 'about:blank', title: 'Not Found', status: 404, detail: 'There is no GET /v1/nothing.' });
+
+  const failed = await app.inject({ method: 'GET', url: '/v1/boom' });
+  assert.equal(failed.statusCode, 500);
+  assert.match(failed.headers['content-type'] as string, /^application\/problem\+json/);
+  assert.deepEqual(failed.json(), { type: 'about:blank', title: 'Internal Server Error', status: 500, detail: 'The server failed. The error was logged.' });
+  assert.doesNotMatch(failed.body, /hunter2|db\.internal/);
+});
+
+test('the settings are checked at start, and every problem is named at once', () => {
+  assert.deepEqual(loadConfig({ DATABASE_URL: 'postgresql://db/pushfuse' }), {
+    databaseUrl: 'postgresql://db/pushfuse',
+    host: '0.0.0.0',
+    port: 3000,
+    logLevel: 'info',
+  });
+  assert.throws(
+    () => loadConfig({ PORT: '99999', LOG_LEVEL: 'loud' }),
+    (e: unknown) =>
+      e instanceof ConfigError &&
+      e.message === 'The server cannot start: DATABASE_URL is not set; PORT should be a port number, not "99999"; LOG_LEVEL should be one of fatal, error, warn, info, debug, trace, silent, not "loud".',
+  );
+});
+
+test('the migrations build exactly the schema in schema.prisma', async (t) => {
+  const { url } = await testDatabase(t);
+  const prisma = (...args: string[]) =>
+    promisify(execFile)('npx', ['--no-install', 'prisma', ...args], { cwd: API_ROOT, env: { ...process.env, DATABASE_URL: url, PRISMA_HIDE_UPDATE_MESSAGE: '1' } });
+  // Exit code 2 would mean a difference, and execFile rejects on it.
+  const { stdout } = await prisma('migrate', 'diff', '--from-config-datasource', '--to-schema', 'prisma/schema.prisma', '--exit-code');
+  assert.match(stdout, /No difference detected/);
+});

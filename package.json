@@ -16,7 +16,8 @@
     "THIRD_PARTY.md"
   ],
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "engines": {
     "node": ">=22"

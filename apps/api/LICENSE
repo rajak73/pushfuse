@@ -1,0 +1,16 @@
+Copyright (c) 2026-2027 rajak73. All rights reserved.
+
+The PushFuse server is everything in this directory, apps/api, and everything
+else under apps/. It is proprietary software. The MIT licence in the LICENSE
+file at the root of this repository does not apply to it.
+
+No licence is granted to use, copy, modify, merge, publish, distribute,
+sublicense, sell, host or run this software, in whole or in part, except
+under a separate written agreement with the copyright holder. That the source
+can be read in a public repository grants none of these rights.
+
+The software may include or depend on third-party open-source packages, which
+stay under their own licences.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED.

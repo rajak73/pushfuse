@@ -286,4 +286,4 @@ If one of these would help you, [open an issue](https://github.com/rajak73/pushf
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE), for the CLI, the action and everything else outside `apps/`. The PushFuse server in `apps/` is proprietary. [LICENSING.md](LICENSING.md) shows where the line runs and how the build keeps it.

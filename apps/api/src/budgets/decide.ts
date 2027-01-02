@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { BudgetUse, DecisionResponse } from '@pushfuse/core/api';
+import type { BudgetUse, DecisionResponse, SentEvidence } from '@pushfuse/core/api';
 import { fromMicros, usd } from '@pushfuse/core/money';
+import { attributeRun, keepAttribution } from '../attribution.ts';
 import type { RunIdentity } from '../auth/oidc.ts';
 import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import type { Budget } from '../generated/prisma/client.ts';
@@ -24,6 +25,8 @@ export interface DecisionInput {
   /** The Idempotency-Key header. */
   key: string;
   estimateUsdMicros: number | undefined;
+  /** What the run sent of the agent it is for, if it sent anything. */
+  evidence: SentEvidence[] | undefined;
   now: Date;
 }
 
@@ -79,6 +82,7 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
     }));
   if (earlier) return { response: earlier.response as unknown as DecisionResponse, replayed: true };
 
+  const attribution = await attributeRun(tx, asker, input.evidence ?? []);
   const budgets = await budgetsFor(tx, asker.orgId, asker.repositoryId, branch);
   const history = await historyEstimate(tx, asker.repositoryId, run.workflowPath);
   const asked = BigInt(input.estimateUsdMicros ?? 0);
@@ -148,7 +152,7 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
     if (budgets.length) reservation = { id: randomUUID(), usdMicros: Number(amount), expiresAt: new Date(input.now.getTime() + HOLD_MS).toISOString() };
   }
 
-  const response: DecisionResponse = { id: decisionId, verdict, rule, explanation, reservation, budgets: uses.map(use) };
+  const response: DecisionResponse = { id: decisionId, verdict, rule, explanation, reservation, budgets: uses.map(use), attribution };
   const subject = {
     repository: run.repository,
     ref: run.ref,
@@ -170,13 +174,16 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
       githubRunId: run.runId,
       runAttempt: run.runAttempt,
       subject,
-      inputsHash: createHash('sha256').update(JSON.stringify({ subject, estimateUsdMicros: input.estimateUsdMicros ?? null })).digest('hex'),
+      inputsHash: createHash('sha256')
+        .update(JSON.stringify({ subject, estimateUsdMicros: input.estimateUsdMicros ?? null, evidence: input.evidence ?? null }))
+        .digest('hex'),
       verdict,
       rule,
       explanation,
       response: response as object,
     },
   });
+  await keepAttribution(tx, asker, attribution);
   if (reservation) {
     await tx.reservation.create({
       data: {

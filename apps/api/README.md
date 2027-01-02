@@ -92,10 +92,14 @@ Authorization: Bearer <the job's GitHub Actions OIDC token>
 Idempotency-Key: gha-<run id>-<run attempt>
 Content-Type: application/json
 
-{}
+{"evidence": [{"kind": "co-author", "value": "noreply@anthropic.com"}]}
 ```
 
-The token says which repository, branch, commit, event, actor and workflow the run is; the body can only add an estimate, as `{"estimateUsdMicros": 240000}`. The action sends none yet. The server checks the token's signature against GitHub's published keys, its issuer, its expiry and its audience, and takes the account from `repository_owner_id`. The App has to be installed on the repository and not suspended.
+The token says which repository, branch, commit, event, actor and workflow the run is. The body can add two things that a token cannot say:
+
+- An estimate, as `"estimateUsdMicros": 240000`. The action sends none yet.
+- Up to 20 pieces of `evidence` of the agent the run is for. The server takes only the kinds `pull-request-author`, `commit-author` and `co-author` from a run, and leaves out any other. It works out again what each piece shows, as [docs/agents.md](../../docs/agents.md) describes. The action sends the list even when it is empty, because the list says that the action reads agent budgets.
+ The server checks the token's signature against GitHub's published keys, its issuer, its expiry and its audience, and takes the account from `repository_owner_id`. The App has to be installed on the repository and not suspended.
 
 In one transaction the server then:
 
@@ -103,7 +107,7 @@ In one transaction the server then:
 2. Counts the run's push, `<repository>:<branch>:<commit>`, once in each window, so the workflows one push starts, and their re-runs, are one push. For a pull request the branch and commit are its head's, from the run's `workflow_run` webhook, because its token names another commit: the merge commit GitHub makes for a `pull_request` run, and the default branch's latest commit for a `pull_request_target` run. Until that webhook is in, such a run counts as a push of its own. A pull request from a fork counts on `<fork>:<branch>`, and no pull request counts as the default branch, whatever its head branch is called.
 3. Adds both to every budget that applies, in a fixed order. A blocking budget is changed only by a conditional `UPDATE` that fails when the run would pass it; then nothing of the run is kept and the answer is `block`. A warning budget takes the run and the answer says so.
 
-The answer names the budget that decided, as `budget:<id>`, explains itself in a sentence, and holds a reservation until the run finishes:
+The answer names the budget that decided, as `budget:<id>`, and explains itself in a sentence. It holds a reservation until the run finishes, and says which agent the run is for, with all the evidence behind it:
 
 ```json
 {
@@ -111,9 +115,17 @@ The answer names the budget that decided, as `budget:<id>`, explains itself in a
   "explanation": "This run would pass the daily budget of acme/app: $4.90 of $5.00 is used or held, and the run needs $0.24.",
   "reservation": null,
   "budgets": [{ "id": "9a41…", "scope": "repository", "period": "day", "onExceed": "block", "windowStart": "2027-01-02T00:00:00.000Z",
-                "usedUsdMicros": 4900000, "limitUsdMicros": 5000000, "pushes": 7, "limitPushes": 20 }]
+                "usedUsdMicros": 4900000, "limitUsdMicros": 5000000, "pushes": 7, "limitPushes": 20 }],
+  "attribution": { "agent": "claude", "confidence": "likely",
+                   "evidence": [{ "kind": "co-author", "value": "noreply@anthropic.com", "agent": "claude", "strength": "likely" }] }
 }
 ```
+
+### Which agent a run is for
+
+The server takes the accounts and the branch from GitHub alone. The account that started the run and the branch come from the run's token. The account that started the attempt comes from the run's `workflow_run` webhook once that is in; on a first attempt both accounts are the same. The rest comes from what the run sends. The rules that turn the evidence into an answer are the CLI's and the action's, in [docs/agents.md](../../docs/agents.md), and a run that names no agent is `unknown`.
+
+The answer is kept in `run_attribution` with the run attempt, the first time the attempt asks, so it is counted for one agent however often it asks. Other jobs of the run get the same answer.
 
 A run attempt gets one answer. Asking again, from another job of the run or with another key, returns the first answer with `Idempotent-Replayed: true` and holds nothing more. A key that another run used is refused with 422, and so is a key of the action's form, `gha-<run id>-<run attempt>`, that names another run, so that no run can take the key of one that has yet to ask.
 

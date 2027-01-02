@@ -20,6 +20,8 @@ GitHub also says who opened a pull request, but anyone who may push to its branc
 
 From a push, the hook reads the commits the push brings in: those on no branch of any remote the clone knows, and not on the branch's tip at the remote. A commit that a merge, a rebase or a fork takes from a remote's branch was brought in by an earlier push, so it is not read again.
 
+On a PushFuse server the accounts and the branch come from GitHub alone. The account that started the run and the branch come from the run's OIDC token. The account that started the attempt comes from the `workflow_run` webhook once that is in. On a first attempt both accounts are the same. A run may send the rest: who opened the pull request and what its commits show. The server works out again what each piece shows, so a run cannot name an account or claim an agent its evidence does not show. On a re-run whose webhook is not in yet, the server can know less than the job does. The action's summary then shows both answers.
+
 The evidence never holds a person's name or address. From a commit, pushfuse reads only the address, and keeps it only when it is an agent's. A trailer line with more than one address names no one, since one of them could be a person's. A value with a space, a control character or a character that changes how text shows, such as one that turns it around, is not read, so no value can pass for more than one piece of evidence or show as something else.
 
 ## How the answer is reached

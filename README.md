@@ -219,6 +219,7 @@ The limits above count one repository. With `server-url`, the action also asks a
   | The server failed or did not answer, twice, or its answer does not fit the API | `unavailable` | warn | warn | block |
 
   GitHub gives no token to a pull request from a fork, and may give none to Dependabot's. Their authors can't change that, so it counts as `unavailable`.
+- **The server is told which agent the run is for.** It takes the accounts and the branch from GitHub. From the action it takes only what the event shows of the pull request's author and the commits, and only pieces that point to an agent, never a person's name or address. [How the agent is found](docs/agents.md).
 - **Without `server-url` nothing changes.** The action sends nothing to anyone but GitHub.
 
 ## Limits

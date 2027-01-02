@@ -31,6 +31,8 @@ export interface RunClaims {
   /** For pull_request events: the head branch. */
   headRef?: string;
   workflow?: string;
+  /** The login that started the run. */
+  actor?: string;
 }
 
 export interface Signing {
@@ -44,7 +46,7 @@ export interface Signing {
 
 /** A token for one job of a run, by default a push to main in acme/app. */
 export async function runToken(run: RunClaims = {}, signing: Signing = {}): Promise<string> {
-  const { repository = 'acme/app', repositoryId = 9001, owner = 'acme', ownerId = 501, runId = 7001, attempt = 1, branch = 'main', sha = SHA, event = 'push', headRef, workflow = 'ci.yml' } = run;
+  const { repository = 'acme/app', repositoryId = 9001, owner = 'acme', ownerId = 501, runId = 7001, attempt = 1, branch = 'main', sha = SHA, event = 'push', headRef, workflow = 'ci.yml', actor = 'octocat' } = run;
   const pullRequest = event === 'pull_request' || event === 'pull_request_target';
   // As GitHub makes them: a pull_request run is for the merge branch, and its sha is the merge commit; a
   // pull_request_target run is for the default branch, and its sha is that branch's latest commit.
@@ -64,7 +66,7 @@ export async function runToken(run: RunClaims = {}, signing: Signing = {}): Prom
     repository_visibility: 'private',
     repository_id: String(repositoryId),
     actor_id: '1',
-    actor: 'octocat',
+    actor,
     workflow: 'CI',
     head_ref: pullRequest ? (headRef ?? branch) : '',
     base_ref: pullRequest ? 'main' : '',

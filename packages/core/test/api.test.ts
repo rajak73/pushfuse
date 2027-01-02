@@ -66,6 +66,48 @@ test('a decision request carries only a whole, non-negative estimate', () => {
   assert.throws(() => parseDecisionRequest('estimate'), rejected('the body should be an object'));
 });
 
+test('a decision request carries at most 20 pieces of evidence, and only of the kinds the server takes from a run', () => {
+  const pieces = [
+    { kind: 'co-author', value: 'noreply@anthropic.com' },
+    { kind: 'actor', value: 'Copilot' },
+    { kind: 'pull-request-author', value: 'Copilot', agent: 'claude', strength: 'confirmed' },
+    { kind: 'commit-author', value: 'sam@example.com' },
+    { kind: 'what-a-newer-action-sends', value: 'x' },
+  ];
+  // The server works out what each piece shows, and finds the person's address shows nothing.
+  assert.deepEqual(parseDecisionRequest({ evidence: pieces }), {
+    evidence: [
+      { kind: 'co-author', value: 'noreply@anthropic.com' },
+      { kind: 'pull-request-author', value: 'Copilot' },
+      { kind: 'commit-author', value: 'sam@example.com' },
+    ],
+  });
+  assert.deepEqual(parseDecisionRequest({ evidence: [] }), { evidence: [] });
+  assert.deepEqual(parseDecisionRequest({ estimateUsdMicros: 5, evidence: Array(20).fill(pieces[0]) }).evidence?.length, 20);
+  const wrong = (evidence: unknown, message: string): void => assert.throws(() => parseDecisionRequest({ evidence }), rejected(message));
+  wrong('co-author', 'evidence should be a list of at most 20');
+  wrong(Array(21).fill(pieces[0]), 'evidence should be a list of at most 20');
+  wrong([null], 'evidence[0] should be an object');
+  wrong([{ kind: 'co-author' }], 'evidence[0].value should be a string that is not empty');
+  wrong([pieces[0], { kind: '', value: 'x' }], 'evidence[1].kind should be a string that is not empty');
+});
+
+test("a decision's attribution is worked out again from its evidence, and left out when the server does not say", () => {
+  const claude = { kind: 'actor', value: 'claude[bot]', agent: 'claude', strength: 'confirmed' };
+  assert.deepEqual(parseDecisionResponse({ ...answer, attribution: { agent: 'claude', confidence: 'confirmed', evidence: [claude] } }).attribution, {
+    agent: 'claude',
+    confidence: 'confirmed',
+    evidence: [claude],
+  });
+  assert.equal('attribution' in parseDecisionResponse(answer), false);
+  // A server cannot say more than its evidence shows: a person's account names no agent.
+  const claimed = { agent: 'claude', confidence: 'confirmed', evidence: [{ kind: 'actor', value: 'sam-example', agent: 'claude', strength: 'confirmed' }] };
+  assert.deepEqual(parseDecisionResponse({ ...answer, attribution: claimed }).attribution, { agent: null, confidence: 'unknown', evidence: [] });
+  for (const attribution of [null, 'claude', { agent: 'claude' }]) {
+    assert.throws(() => parseDecisionResponse({ ...answer, attribution }), rejected('attribution should be an object with a list of evidence'));
+  }
+});
+
 test('a problem is read only when it has the fields RFC 9457 names', () => {
   assert.deepEqual(parseProblem({ type: 'about:blank', title: 'Forbidden', status: 403, detail: 'Not installed.', extra: 1 }), {
     type: 'about:blank',

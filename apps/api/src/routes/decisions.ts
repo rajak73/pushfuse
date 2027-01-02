@@ -70,7 +70,7 @@ export async function decisions(app: FastifyInstance, { db, tokens, now }: Servi
     }
     const body = decisionRequest(request.body);
     const asker = await askerFor(db, run);
-    const { response, replayed } = await decide(db, asker, { key, estimateUsdMicros: body.estimateUsdMicros, now: now() });
+    const { response, replayed } = await decide(db, asker, { key, estimateUsdMicros: body.estimateUsdMicros, evidence: body.evidence, now: now() });
     if (replayed) reply.header('idempotent-replayed', 'true');
     return response;
   });

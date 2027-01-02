@@ -94,6 +94,9 @@ export interface RunFields {
   /** owner/name of the repository the head branch lives in, when it is another one than `repo`, such as a fork. */
   headRepository?: string;
   repo?: Repo;
+  /** The logins that started the run and this attempt of it, octocat's by default. */
+  actor?: string;
+  triggeringActor?: string;
 }
 
 export const workflowRunEvent = ({
@@ -107,6 +110,8 @@ export const workflowRunEvent = ({
   event = 'push',
   headRepository,
   repo = APP,
+  actor = SENDER.login,
+  triggeringActor = actor,
 }: RunFields = {}) => ({
   action: status === 'completed' ? 'completed' : status === 'in_progress' ? 'in_progress' : 'requested',
   workflow_run: {
@@ -126,8 +131,8 @@ export const workflowRunEvent = ({
     created_at: '2027-01-02T10:00:00Z',
     updated_at: updatedAt,
     run_started_at: '2027-01-02T10:00:00Z',
-    actor: SENDER,
-    triggering_actor: SENDER,
+    actor: { ...SENDER, login: actor },
+    triggering_actor: { ...SENDER, login: triggeringActor },
     head_repository: headRepository
       ? { id: repo.id + 100_000, name: headRepository.split('/')[1], full_name: headRepository }
       : { id: repo.id, name: repo.name, full_name: `acme/${repo.name}` },

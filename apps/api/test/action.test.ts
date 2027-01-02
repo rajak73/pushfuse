@@ -55,11 +55,11 @@ interface Step {
   summary: string;
 }
 
-/** Run the action as one step of `run`, a push to main in acme/app. */
-function step(t: TestContext, env: NodeJS.ProcessEnv, run: RunClaims): Promise<Step> {
+/** Run the action as one step of `run`, a push to main in acme/app, with more of the event if given. */
+function step(t: TestContext, env: NodeJS.ProcessEnv, run: RunClaims, event: object = {}): Promise<Step> {
   const dir = mkdtempSync(join(tmpdir(), 'pushfuse-action-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, 'event.json'), JSON.stringify({ repository: { private: true, default_branch: 'main' } }));
+  writeFileSync(join(dir, 'event.json'), JSON.stringify({ repository: { private: true, default_branch: 'main' }, ...event }));
   writeFileSync(join(dir, 'summary'), '');
   writeFileSync(join(dir, 'output'), '');
   const stepEnv = {
@@ -117,11 +117,18 @@ test('the built action holds a push on the server, gets the same answer in every
   assert.equal(await db.decision.count(), 1);
   assert.equal(await db.reservation.count(), 1);
 
-  // The next push passes the limit of one push a day.
+  // The next push, of a commit Claude Code made as the person, passes the limit of one push a day. The server is sent
+  // what the commits show, and keeps which agent the run is for.
   run = { runId: 7002, sha: 'f'.repeat(40) };
-  const next = await step(t, env, run);
+  const commit = { message: 'Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>', author: { name: 'Sam Example', email: 'sam@example.com' } };
+  const next = await step(t, env, run, { commits: [commit], head_commit: commit });
   assert.equal(next.code, 1, next.out);
-  assert.deepEqual(next.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit', agent: 'unknown', 'agent-confidence': 'unknown' });
+  assert.deepEqual(next.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit', agent: 'claude', 'agent-confidence': 'likely' });
+  const kept = await db.runAttribution.findFirstOrThrow({ where: { githubRunId: 7002n } });
+  assert.deepEqual([kept.agent, kept.confidence, kept.evidence], ['claude', 'likely', [{ kind: 'co-author', value: 'noreply@anthropic.com', agent: 'claude', strength: 'likely' }]]);
+  // The server counts it as the action does, so the summary says it once.
+  assert.match(next.summary, /\*\*Agent:\*\* claude, likely: a commit is co-authored by noreply@anthropic\.com\./);
+  assert.doesNotMatch(next.summary, /as the server counts it/);
   assert.match(next.out, /::error title=Fuse blown::The PushFuse server stopped this run\. This push would pass the daily budget of acme\/app: 1 of 1 pushes are used\./);
   assert.equal(await db.reservation.count(), 1);
 

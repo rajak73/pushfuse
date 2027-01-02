@@ -1,3 +1,5 @@
+import { type Attribution, type Evidence, type EvidenceKind, MAX_EVIDENCE, parseAttribution } from './attribution.ts';
+
 /**
  * What the action and a PushFuse server say to each other, version 1. Both sides check every body against these
  * types, so a server and an action of different versions fail with a clear message instead of guessing.
@@ -26,6 +28,16 @@ export const ON_EXCEED = ['warn', 'block'] as const;
 export type OnExceed = (typeof ON_EXCEED)[number];
 
 /**
+ * The evidence a run may send of the agent it is for: what the event tells the action of the pull request and the
+ * commits, which the run's token does not say. The accounts that started the run and the branch come from GitHub
+ * alone, so the server takes no other kind from a run.
+ */
+export const RUN_EVIDENCE: readonly EvidenceKind[] = ['pull-request-author', 'commit-author', 'co-author'];
+
+/** A piece of evidence as a run sends it. The server works out again what it shows. */
+export type SentEvidence = Pick<Evidence, 'kind' | 'value'>;
+
+/**
  * The body of POST /v1/decisions. The server takes the repository, branch, commit, event and actor from the
  * caller's OIDC token and never from here, so the body holds only what a token cannot say.
  */
@@ -35,6 +47,8 @@ export interface DecisionRequest {
    * what recent runs of the same workflow cost, so a low guess cannot get a run past a budget.
    */
   estimateUsdMicros?: number;
+  /** At most MAX_EVIDENCE pieces. Pieces of a kind not in RUN_EVIDENCE are left out, as a newer caller may send them. */
+  evidence?: SentEvidence[];
 }
 
 /** One budget that applied to a decision, as it stands after it. */
@@ -69,6 +83,8 @@ export interface DecisionResponse {
   /** Null when the run was stopped, or when no budget applies. */
   reservation: Reservation | null;
   budgets: BudgetUse[];
+  /** The agent the server counts the run for, and all that shows it. Left out by a server that does not say. */
+  attribution?: Attribution;
 }
 
 /** An error, as application/problem+json (RFC 9457). */
@@ -100,9 +116,21 @@ const oneOf = <T extends string>(values: readonly T[]): Check<T> => (v, at) =>
 /** Micro-dollars are whole numbers, so amounts add up exactly. 2^53 of them is about nine billion dollars. */
 export const micros = count;
 
+function sentEvidence(v: unknown): SentEvidence[] {
+  if (!Array.isArray(v) || v.length > MAX_EVIDENCE) fail('evidence', `a list of at most ${MAX_EVIDENCE}`);
+  const pieces = v.map((item, i) => {
+    const o = record(item, `evidence[${i}]`);
+    return { kind: text(o.kind, `evidence[${i}].kind`), value: text(o.value, `evidence[${i}].value`) };
+  });
+  return pieces.filter((p): p is SentEvidence => (RUN_EVIDENCE as readonly string[]).includes(p.kind));
+}
+
 export function parseDecisionRequest(body: unknown): DecisionRequest {
   const o = record(body ?? {}, 'the body');
-  return o.estimateUsdMicros === undefined ? {} : { estimateUsdMicros: micros(o.estimateUsdMicros, 'estimateUsdMicros') };
+  return {
+    ...(o.estimateUsdMicros === undefined ? {} : { estimateUsdMicros: micros(o.estimateUsdMicros, 'estimateUsdMicros') }),
+    ...(o.evidence === undefined ? {} : { evidence: sentEvidence(o.evidence) }),
+  };
 }
 
 function budgetUse(v: unknown, at: string): BudgetUse {
@@ -135,6 +163,7 @@ export function parseDecisionResponse(body: unknown): DecisionResponse {
     explanation: text(o.explanation, 'explanation'),
     reservation: nullable(reservation)(o.reservation, 'reservation'),
     budgets: (o.budgets as unknown[]).map((b, i) => budgetUse(b, `budgets[${i}]`)),
+    ...(o.attribution === undefined ? {} : { attribution: parseAttribution(o.attribution) ?? fail('attribution', 'an object with a list of evidence') }),
   };
 }
 

@@ -7370,6 +7370,7 @@ var require_dist = __commonJS({
 import { appendFileSync, readFileSync } from "node:fs";
 
 // packages/core/src/attribution.ts
+var EVIDENCE_KINDS = ["actor", "triggering-actor", "pull-request-author", "commit-author", "co-author", "branch", "environment"];
 var ACCOUNTS = ["actor", "triggering-actor"];
 var KNOWN_AGENTS = [
   // Copilot's commits and trailers carry its login in a no-reply address, whatever name they give.
@@ -7524,6 +7525,7 @@ function attribute(evidence) {
   return attempt.length === 1 ? answer(attempt[0], "confirmed") : unknown;
 }
 var attributeFacts = (facts) => attribute(gather(facts));
+var attributeEvidence = (found) => attribute(settle(found));
 var PHRASE = {
   actor: (v) => `the run was started by ${v}`,
   "triggering-actor": (v) => `this attempt was started by ${v}`,
@@ -7549,6 +7551,18 @@ function describe(a) {
   const rest = a.evidence.filter((e) => !decided(e));
   const also = rest.length ? ` Also seen: ${phrases(rest)}.` : "";
   return `${label(a)}: ${phrases(a.evidence.filter(decided))}.${also}`;
+}
+function parseAttribution(v, kinds = EVIDENCE_KINDS) {
+  if (typeof v !== "object" || v === null) return void 0;
+  const { evidence } = v;
+  if (!Array.isArray(evidence)) return void 0;
+  return attributeEvidence(evidence.map((item) => parseEvidence(item, kinds)));
+}
+function parseEvidence(v, kinds = EVIDENCE_KINDS) {
+  if (typeof v !== "object" || v === null) return void 0;
+  const { kind, value } = v;
+  if (!kinds.includes(kind) || typeof value !== "string") return void 0;
+  return evidenceFor(kind, value);
 }
 
 // packages/core/src/money.ts
@@ -8111,6 +8125,7 @@ var VERDICTS = ["allow", "warn", "block", "require-approval"];
 var SCOPES = ["org", "repository", "branch"];
 var PERIODS = ["hour", "day", "month"];
 var ON_EXCEED = ["warn", "block"];
+var RUN_EVIDENCE = ["pull-request-author", "commit-author", "co-author"];
 var ContractError = class extends Error {
 };
 function fail(at, want) {
@@ -8150,7 +8165,8 @@ function parseDecisionResponse(body) {
     rule: nullable(text)(o.rule, "rule"),
     explanation: text(o.explanation, "explanation"),
     reservation: nullable(reservation)(o.reservation, "reservation"),
-    budgets: o.budgets.map((b, i) => budgetUse(b, `budgets[${i}]`))
+    budgets: o.budgets.map((b, i) => budgetUse(b, `budgets[${i}]`)),
+    ...o.attribution === void 0 ? {} : { attribution: parseAttribution(o.attribution) ?? fail("attribution", "an object with a list of evidence") }
   };
 }
 function parseProblem(body) {
@@ -8163,6 +8179,9 @@ function parseProblem(body) {
 // src/server.ts
 var SERVER_TIMEOUT_MS = 1e4;
 var RETRY_AFTER_MS = 1e3;
+var decisionRequest = (agent) => ({
+  evidence: (agent?.evidence ?? []).filter((e) => RUN_EVIDENCE.includes(e.kind)).map(({ kind, value }) => ({ kind, value }))
+});
 var LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 function badServerUrl(raw) {
   let url;
@@ -8187,10 +8206,10 @@ function failure(error) {
   const cause = error.cause;
   return typeof cause?.code === "string" ? cause.code : error.message;
 }
-async function askServer({ serverUrl, env: env2, tokenless }) {
+async function askServer({ serverUrl, env: env2, tokenless, agent }) {
   try {
     const token = await oidcToken(audienceFor(serverUrl), env2, tokenless);
-    return { answer: await decisionFor(serverUrl, token, env2) };
+    return { answer: await decisionFor(serverUrl, token, env2, JSON.stringify(decisionRequest(agent))) };
   } catch (error) {
     if (error instanceof Unanswered) return { gap: error.gap };
     return { gap: { kind: "unavailable", detail: `pushfuse could not ask the PushFuse server: ${error.message}` } };
@@ -8216,7 +8235,7 @@ async function oidcToken(audience, env2, tokenless) {
   console.log(`::add-mask::${value}`);
   return value;
 }
-async function decisionFor(serverUrl, token, env2) {
+async function decisionFor(serverUrl, token, env2, body) {
   if (!env2.GITHUB_RUN_ID) throw unanswered("unavailable", "GITHUB_RUN_ID is not set, so the PushFuse server could not be asked");
   const url = new URL(`${serverUrl.replace(/\/+$/, "")}${DECISIONS_PATH}`);
   const headers = {
@@ -8230,7 +8249,7 @@ async function decisionFor(serverUrl, token, env2) {
     const last = attempt === 2;
     let res;
     try {
-      res = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+      res = await fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
     } catch (error) {
       if (last) throw unanswered("unavailable", `The PushFuse server did not answer: ${failure(error)}`);
       await sleep2(RETRY_AFTER_MS);
@@ -8411,13 +8430,14 @@ function annotation({ verdict, code, message }, label2) {
   if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label2}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
   return "Fuse holds.";
 }
-function serverPart(server, decision) {
+function serverPart(server, decision, agent) {
   if ("gap" in server) {
     const { detail } = server.gap;
     return decision.message.startsWith(detail) ? [] : [`It could not be asked. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`];
   }
-  const { explanation, budgets } = server.answer;
+  const { explanation, budgets, attribution } = server.answer;
   const parts = decision.message.includes(explanation) ? [] : [explanation];
+  if (attribution && (!agent || describe(attribution) !== describe(agent))) parts.push(`**Agent, as the server counts it:** ${markdown(describe(attribution))}`);
   if (budgets.length) parts.push(serverTable(budgets));
   return parts;
 }
@@ -8429,7 +8449,7 @@ function report(decision, result, publicRepo, notes, label2, server, agent) {
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote("measured"));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
-  const said = server ? serverPart(server, decision) : [];
+  const said = server ? serverPart(server, decision, agent) : [];
   if (said.length) parts.push("#### PushFuse server", ...said);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join("\n\n")}
@@ -8505,7 +8525,7 @@ async function main() {
   }
   let server;
   if (serverUrl && (decision.verdict === "allow" || decision.verdict === "warn")) {
-    server = await askServer({ serverUrl, env, tokenless });
+    server = await askServer({ serverUrl, env, tokenless, agent });
     decision = stricterDecision(decision, "answer" in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
   }
   report(decision, result, publicRepo, notes, label2, server, agent);

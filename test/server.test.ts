@@ -111,7 +111,8 @@ test('a run asks once, with a token made for that server alone and one key per r
   assert.equal(asked!.headers.authorization, `Bearer oidc-for-${r.url}`);
   assert.equal(asked!.headers['idempotency-key'], 'gha-4242-2');
   assert.equal(asked!.headers['content-type'], 'application/json');
-  assert.equal(asked!.body, '{}');
+  // The list is sent even when it is empty, as it says that this action reads agent budgets.
+  assert.equal(asked!.body, '{"evidence":[]}');
   // GitHub's toolkit masks the token, and so does the action. The request token is never written.
   assert.match(r.out, new RegExp(`^::add-mask::oidc-for-${r.url}$`, 'm'));
   assert.doesNotMatch(r.out + r.summary, /request-token-secret/);
@@ -119,6 +120,47 @@ test('a run asks once, with a token made for that server alone and one key per r
   assert.match(r.summary, /#### PushFuse server\n\nEvery budget holds\. This run holds \$0\.24 in each until its jobs finish\./);
   assert.match(r.summary, /\| This repository today \| \$0\.60, 3 pushes \| \$1\.00, 20 pushes \| stops the build \|/);
   assert.match(r.summary, /\| The account this month \| \$41\.50 \| \$200\.00 \| warns \|/);
+});
+
+test('a run sends the server only the evidence the server takes from a run, and is told when the server counts it otherwise', async (t) => {
+  // A push from Claude Code, made as the person, on a branch named for Claude, in an attempt started again by an app.
+  const author = { name: 'Sam Example', email: 'sam@example.com' };
+  const commits = [{ message: 'Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>', author: { ...author, email: 'noreply@anthropic.com' } }];
+  const event = { commits, head_commit: commits[0] };
+  const env = (url: string) => ({ ...tokenEnv(url), GITHUB_ACTOR: 'sam-example', GITHUB_TRIGGERING_ACTOR: 'rerun-bot[bot]', GITHUB_REF_TYPE: 'branch', GITHUB_REF_NAME: 'claude/fix' });
+  const claude = {
+    agent: 'claude',
+    confidence: 'likely' as const,
+    evidence: [
+      { kind: 'branch' as const, value: 'claude/fix', agent: 'claude', strength: 'likely' as const },
+      { kind: 'commit-author' as const, value: 'noreply@anthropic.com', agent: 'claude', strength: 'likely' as const },
+    ],
+  };
+  const fake = await fakeServer(t, (seen) => (seen.path === '/v1/decisions' ? { body: answer({ attribution: claude }) } : undefined));
+  const r = await runAction(t, routes(RECENT, {}), { 'server-url': fake.url }, event, env(fake.url));
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual([r.outputs.agent, r.outputs['agent-confidence']], ['claude', 'likely']);
+  // No account, no branch and no name of a person: the server reads those from GitHub, and a person's are no evidence.
+  const sent = JSON.parse(fake.seen.find((s) => s.path === '/v1/decisions')!.body);
+  assert.deepEqual(sent, {
+    evidence: [
+      { kind: 'commit-author', value: 'noreply@anthropic.com' },
+      { kind: 'co-author', value: 'noreply@anthropic.com' },
+    ],
+  });
+  assert.doesNotMatch(JSON.stringify(sent), /sam|rerun-bot|claude\/fix/i);
+  // The server did not hear of the re-run yet, so it counts the run as claude's without it.
+  assert.match(
+    r.summary,
+    /\*\*Agent, as the server counts it:\*\* claude, likely: the branch is claude\/fix and a commit is authored by noreply@anthropic\.com\.\n/,
+  );
+
+  // When the server counts the run as the action does, the summary says it once.
+  const same = await fakeServer(t, (seen) => (seen.path === '/v1/decisions' ? { body: answer({ attribution: { agent: null, confidence: 'unknown', evidence: [] } }) } : undefined));
+  const plain = await runAction(t, routes(RECENT, {}), { 'server-url': same.url }, {}, tokenEnv(same.url));
+  assert.equal(plain.code, 0, plain.out);
+  assert.match(plain.summary, /\*\*Agent:\*\* unknown: nothing points to an agent\./);
+  assert.doesNotMatch(plain.summary, /as the server counts it/);
 });
 
 test('a server behind a path is asked there, and the token is still made for its origin', async (t) => {

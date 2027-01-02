@@ -86,7 +86,10 @@ test('a request has to carry an Idempotency-Key and a body of version 1', async 
 test('a run that no budget covers is allowed, holds nothing, and the answer is kept', async (t) => {
   const { app, db } = await setup(t);
   const answer = await decision(app, {}, { estimate: 50_000 });
-  assert.deepEqual({ ...answer, id: '' }, { id: '', verdict: 'allow', rule: null, explanation: 'No budget applies to acme/app.', reservation: null, budgets: [] });
+  assert.deepEqual(
+    { ...answer, id: '' },
+    { id: '', verdict: 'allow', rule: null, explanation: 'No budget applies to acme/app.', reservation: null, budgets: [], attribution: { agent: null, confidence: 'unknown', evidence: [] } },
+  );
   const stored = await db.decision.findUniqueOrThrow({ where: { id: answer.id } });
   assert.equal(stored.verdict, 'allow');
   assert.deepEqual(stored.response, answer);
@@ -103,6 +106,66 @@ test('a run that no budget covers is allowed, holds nothing, and the answer is k
     push: '9001:main:0123456789abcdef0123456789abcdef01234567',
   });
   assert.equal(await db.reservation.count(), 0);
+});
+
+test('the server says which agent a run is for and what shows it, from GitHub and from what a run may send, and keeps it', async (t) => {
+  const { app, db } = await setup(t);
+  const kept = async (runId: number, attempt = 1) => {
+    const row = await db.runAttribution.findUniqueOrThrow({
+      where: { repositoryId_githubRunId_runAttempt: { repositoryId: (await db.repository.findFirstOrThrow({ where: { fullName: 'acme/app' } })).id, githubRunId: BigInt(runId), runAttempt: attempt } },
+    });
+    return { agent: row.agent, confidence: row.confidence, evidence: row.evidence };
+  };
+
+  // A run of the Copilot coding agent: its token names the account that started it.
+  const copilot = await decision(app, { runId: 7101, actor: 'Copilot', branch: 'copilot/fix' });
+  assert.deepEqual(copilot.attribution, {
+    agent: 'copilot',
+    confidence: 'confirmed',
+    evidence: [
+      { kind: 'actor', value: 'Copilot', agent: 'copilot', strength: 'confirmed' },
+      { kind: 'triggering-actor', value: 'Copilot', agent: 'copilot', strength: 'confirmed' },
+      { kind: 'branch', value: 'copilot/fix', agent: 'copilot', strength: 'likely' },
+    ],
+  });
+  assert.deepEqual(await kept(7101), copilot.attribution);
+
+  // A person's push from Claude Code: only what the run sends shows it. An account it sends is not taken, and a
+  // person's address is no evidence.
+  const sent = [
+    { kind: 'actor' as const, value: 'claude[bot]' },
+    { kind: 'co-author' as const, value: 'noreply@anthropic.com' },
+    { kind: 'commit-author' as const, value: 'sam@example.com' },
+  ];
+  const claude = await decision(app, { runId: 7102, actor: 'sam-example' }, { evidence: sent });
+  const coAuthor = { kind: 'co-author', value: 'noreply@anthropic.com', agent: 'claude', strength: 'likely' };
+  assert.deepEqual(claude.attribution, { agent: 'claude', confidence: 'likely', evidence: [coAuthor] });
+  // A run attempt is counted for one agent: asking again with other evidence changes nothing.
+  assert.deepEqual((await decision(app, { runId: 7102, actor: 'sam-example' }, { evidence: [] })).attribution, claude.attribution);
+  assert.deepEqual(await kept(7102), claude.attribution);
+  assert.equal(await db.runAttribution.count(), 2);
+
+  // On a later attempt, the account that started it comes from the workflow_run webhook, once that is in. Until then
+  // the server does not say who started the attempt, as the token names only who started the run.
+  assert.deepEqual((await decision(app, { runId: 7103, attempt: 2, actor: 'sam-example' })).attribution, { agent: null, confidence: 'unknown', evidence: [] });
+  assert.deepEqual((await decision(app, { runId: 7106, attempt: 2, actor: 'Copilot' })).attribution, {
+    agent: 'copilot',
+    confidence: 'confirmed',
+    evidence: [{ kind: 'actor', value: 'Copilot', agent: 'copilot', strength: 'confirmed' }],
+  });
+  const receive = async (payload: object) => {
+    assert.equal((await deliver(app, 'workflow_run', payload)).statusCode, 202);
+    await drain(db);
+  };
+  await receive(workflowRunEvent({ id: 7104, attempt: 2, status: 'in_progress', conclusion: null, actor: 'sam-example', triggeringActor: 'Copilot' }));
+  assert.deepEqual((await decision(app, { runId: 7104, attempt: 2, actor: 'sam-example' })).attribution, {
+    agent: 'copilot',
+    confidence: 'confirmed',
+    evidence: [{ kind: 'triggering-actor', value: 'Copilot', agent: 'copilot', strength: 'confirmed' }],
+  });
+  // A run of another repository tells nothing of this one's.
+  await receive(workflowRunEvent({ id: 7105, attempt: 2, status: 'in_progress', conclusion: null, triggeringActor: 'Copilot', repo: SITE }));
+  assert.deepEqual((await decision(app, { runId: 7105, attempt: 2 })).attribution, { agent: null, confidence: 'unknown', evidence: [] });
 });
 
 test('a run that fits its budgets is allowed and holds its estimate in each', async (t) => {

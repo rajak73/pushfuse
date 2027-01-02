@@ -203,14 +203,16 @@ function annotation({ verdict, code, message }: Decision, label: string): string
   return 'Fuse holds.';
 }
 
-/** What the server said and counted, less what the decision above already says. */
-function serverPart(server: ServerAnswer, decision: Decision): string[] {
+/** What the server said and counted, less what the decision and the agent above already say. */
+function serverPart(server: ServerAnswer, decision: Decision, agent: Attribution | undefined): string[] {
   if ('gap' in server) {
     const { detail } = server.gap;
     return decision.message.startsWith(detail) ? [] : [`It could not be asked. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`];
   }
-  const { explanation, budgets } = server.answer;
+  const { explanation, budgets, attribution } = server.answer;
   const parts = decision.message.includes(explanation) ? [] : [explanation];
+  // The server reads the accounts from GitHub itself, so on a re-run it can know less than the job does.
+  if (attribution && (!agent || describe(attribution) !== describe(agent))) parts.push(`**Agent, as the server counts it:** ${markdown(describe(attribution))}`);
   if (budgets.length) parts.push(serverTable(budgets));
   return parts;
 }
@@ -224,7 +226,7 @@ function report(decision: Decision, result: GateResult | undefined, publicRepo: 
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote('measured'));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
-  const said = server ? serverPart(server, decision) : [];
+  const said = server ? serverPart(server, decision, agent) : [];
   if (said.length) parts.push('#### PushFuse server', ...said);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join('\n\n')}\n`);
@@ -304,7 +306,7 @@ async function main(): Promise<void> {
   // A run that stops here holds nothing on the server. One that may go on asks it, and the stricter answer counts.
   let server: ServerAnswer | undefined;
   if (serverUrl && (decision.verdict === 'allow' || decision.verdict === 'warn')) {
-    server = await askServer({ serverUrl, env, tokenless });
+    server = await askServer({ serverUrl, env, tokenless, agent });
     decision = stricterDecision(decision, 'answer' in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
   }
   report(decision, result, publicRepo, notes, label, server, agent);

@@ -7531,6 +7531,7 @@ function attribute(evidence) {
   return attempt.length === 1 ? answer(attempt[0], "confirmed") : unknown;
 }
 var attributeFacts = (facts) => attribute(gather(facts));
+var attributeEvidence = (found) => attribute(settle(found));
 var PHRASE = {
   actor: (v) => `the run was started by ${v}`,
   "triggering-actor": (v) => `this attempt was started by ${v}`,
@@ -7561,7 +7562,7 @@ function parseAttribution(v, kinds = EVIDENCE_KINDS) {
   if (typeof v !== "object" || v === null) return void 0;
   const { evidence } = v;
   if (!Array.isArray(evidence)) return void 0;
-  return attribute(settle(evidence.map((item) => parseEvidence(item, kinds))));
+  return attributeEvidence(evidence.map((item) => parseEvidence(item, kinds)));
 }
 function parseEvidence(v, kinds = EVIDENCE_KINDS) {
   if (typeof v !== "object" || v === null) return void 0;

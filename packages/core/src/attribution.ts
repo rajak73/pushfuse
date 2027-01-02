@@ -100,7 +100,7 @@ const OFF: ReadonlySet<string> = new Set(['', '0', 'false', 'no', 'off']);
 /** The longest value evidence holds. A longer one is shortened, the same way wherever it is read. */
 const MAX_VALUE = 200;
 /** The most evidence one answer holds. */
-const MAX_EVIDENCE = 20;
+export const MAX_EVIDENCE = 20;
 
 const lower = (s: string): string => s.toLowerCase();
 const BY_LOGIN = new Map(KNOWN_AGENTS.flatMap((a) => a.logins.map((l) => [lower(l), a.id] as const)));
@@ -331,6 +331,9 @@ export function attribute(evidence: readonly Evidence[]): Attribution {
 
 export const attributeFacts = (facts: Facts): Attribution => attribute(gather(facts));
 
+/** The answer the evidence found gives, with each piece once and no more of them than gather keeps. */
+export const attributeEvidence = (found: Iterable<Evidence | undefined>): Attribution => attribute(settle(found));
+
 /**
  * The agents whose budgets count a run: its agent, or, when the evidence cannot name one, UNKNOWN and every agent the
  * evidence names, so that evidence for a second agent never takes a run out of the first one's budget. Empty when
@@ -409,7 +412,7 @@ export function parseAttribution(v: unknown, kinds: readonly EvidenceKind[] = EV
   if (typeof v !== 'object' || v === null) return undefined;
   const { evidence } = v as Record<string, unknown>;
   if (!Array.isArray(evidence)) return undefined;
-  return attribute(settle(evidence.map((item: unknown) => parseEvidence(item, kinds))));
+  return attributeEvidence(evidence.map((item: unknown) => parseEvidence(item, kinds)));
 }
 
 /** One piece of evidence, worked out again from its kind and value, so a value cannot claim an agent it does not show. */

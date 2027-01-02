@@ -1,0 +1,27 @@
+name: Probe OIDC claims
+on:
+  push:
+    branches: [ci/probe-oidc]
+  pull_request:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  claims:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Read the token's claims and check it with the server's verifier
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          mkdir /tmp/p
+          cp apps/api/src/auth/oidc.ts .github/probe/check.ts /tmp/p/
+          cd /tmp/p
+          npm init -y >/dev/null
+          npm i --no-audit --no-fund --loglevel=error jose@6.3.1 >/dev/null
+          node check.ts

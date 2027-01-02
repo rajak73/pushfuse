@@ -31,17 +31,28 @@ test('errors leave as application/problem+json, and say nothing about the server
 });
 
 test('the settings are checked at start, and every problem is named at once', () => {
-  assert.deepEqual(loadConfig({ DATABASE_URL: 'postgresql://db/pushfuse' }), {
+  const secret = 'a-webhook-secret-of-some-length';
+  assert.deepEqual(loadConfig({ DATABASE_URL: 'postgresql://db/pushfuse', PUSHFUSE_WEBHOOK_SECRET: secret }), {
     databaseUrl: 'postgresql://db/pushfuse',
+    webhookSecret: secret,
+    worker: true,
     host: '0.0.0.0',
     port: 3000,
     logLevel: 'info',
   });
+  assert.equal(loadConfig({ DATABASE_URL: 'postgresql://db/pushfuse', PUSHFUSE_WEBHOOK_SECRET: secret, PUSHFUSE_WORKER: 'off' }).worker, false);
   assert.throws(
     () => loadConfig({ PORT: '99999', LOG_LEVEL: 'loud' }),
     (e: unknown) =>
       e instanceof ConfigError &&
-      e.message === 'The server cannot start: DATABASE_URL is not set; PORT should be a port number, not "99999"; LOG_LEVEL should be one of fatal, error, warn, info, debug, trace, silent, not "loud".',
+      e.message ===
+        'The server cannot start: DATABASE_URL is not set; PUSHFUSE_WEBHOOK_SECRET is not set; PORT should be a port number, not "99999"; LOG_LEVEL should be one of fatal, error, warn, info, debug, trace, silent, not "loud".',
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'postgresql://db/pushfuse', PUSHFUSE_WEBHOOK_SECRET: 'short', PUSHFUSE_WORKER: 'yes' }),
+    (e: unknown) =>
+      e instanceof ConfigError &&
+      e.message === 'The server cannot start: PUSHFUSE_WEBHOOK_SECRET should be at least 16 characters; PUSHFUSE_WORKER should be "on" or "off", not "yes".',
   );
 });
 

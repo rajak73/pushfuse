@@ -26,6 +26,9 @@ model Org {
   updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
   installations   Installation[]
   repositories    Repository[]
+  workflowRuns    WorkflowRun[]
+  jobs            Job[]
+  costEntries     CostEntry[]
 
   @@map("org")
 }
@@ -65,7 +68,129 @@ model Repository {
   removedAt      DateTime?     @map("removed_at") @db.Timestamptz(3)
   createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  workflowRuns   WorkflowRun[]
+  jobs           Job[]
+  costEntries    CostEntry[]
 
   @@index([orgId])
   @@map("repository")
+}
+
+enum DeliveryStatus {
+  pending
+  done
+  failed
+}
+
+/// Every webhook GitHub sent, stored once by its delivery id, so a replay changes nothing. The table is also the
+/// queue: workers take pending rows with FOR UPDATE SKIP LOCKED. It has no org_id, because the org is only known
+/// once the delivery is processed.
+model WebhookDelivery {
+  id                   String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// X-GitHub-Delivery. A redelivery from GitHub keeps it.
+  deliveryId           String         @unique @map("delivery_id")
+  /// X-GitHub-Event, such as "workflow_job".
+  event                String
+  action               String?
+  githubInstallationId BigInt?        @map("github_installation_id")
+  payload              Json
+  status               DeliveryStatus @default(pending)
+  attempts             Int            @default(0)
+  nextAttemptAt        DateTime       @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  receivedAt           DateTime       @default(now()) @map("received_at") @db.Timestamptz(3)
+  processedAt          DateTime?      @map("processed_at") @db.Timestamptz(3)
+  /// Why the last attempt failed.
+  error                String?
+
+  @@index([status, nextAttemptAt])
+  @@map("webhook_delivery")
+}
+
+/// One attempt of a workflow run, from the workflow_run webhook.
+model WorkflowRun {
+  id              String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId           String     @map("org_id") @db.Uuid
+  org             Org        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repositoryId    String     @map("repository_id") @db.Uuid
+  repository      Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  githubRunId     BigInt     @map("github_run_id")
+  runAttempt      Int        @map("run_attempt")
+  /// .github/workflows/ci.yml, without the @ref GitHub adds for some runs.
+  workflowPath    String     @map("workflow_path")
+  event           String
+  headBranch      String?    @map("head_branch")
+  /// owner/name of the repository the branch lives in. It differs for forks and is null when the fork is gone.
+  headRepository  String?    @map("head_repository")
+  headSha         String     @map("head_sha")
+  actor           String?
+  triggeringActor String?    @map("triggering_actor")
+  status          String
+  conclusion      String?
+  startedAt       DateTime?  @map("started_at") @db.Timestamptz(3)
+  /// GitHub's updated_at. A delivery older than what is stored is ignored, as webhooks can arrive out of order.
+  githubUpdatedAt DateTime   @map("github_updated_at") @db.Timestamptz(3)
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime   @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([githubRunId, runAttempt])
+  @@index([repositoryId, workflowPath])
+  @@map("workflow_run")
+}
+
+/// One job, from the workflow_job webhook. It can arrive before its run, so it refers to the run by GitHub's ids.
+model Job {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId        String     @map("org_id") @db.Uuid
+  org          Org        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repositoryId String     @map("repository_id") @db.Uuid
+  repository   Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  githubJobId  BigInt     @unique @map("github_job_id")
+  githubRunId  BigInt     @map("github_run_id")
+  runAttempt   Int        @map("run_attempt")
+  name         String
+  labels       String[]
+  runnerGroup  String?    @map("runner_group")
+  status       String
+  conclusion   String?
+  startedAt    DateTime?  @map("started_at") @db.Timestamptz(3)
+  completedAt  DateTime?  @map("completed_at") @db.Timestamptz(3)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime   @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@index([githubRunId, runAttempt])
+  @@map("job")
+}
+
+enum CostSource {
+  estimated
+  measured
+  invoiced
+}
+
+/// What something cost, by where the figure comes from. Rows are never changed, and figures of different sources
+/// are compared, never added.
+model CostEntry {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId        String     @map("org_id") @db.Uuid
+  org          Org        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repositoryId String     @map("repository_id") @db.Uuid
+  repository   Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  branch       String?
+  source       CostSource
+  minutes      Int
+  usdMicros    BigInt     @map("usd_micros")
+  /// The PRICE_LIST version the dollars were worked out with. Null for invoiced figures.
+  priceVersion String?    @map("price_version")
+  githubRunId  BigInt?    @map("github_run_id")
+  runAttempt   Int?       @map("run_attempt")
+  /// When the cost was incurred: for a job, when it finished.
+  occurredAt   DateTime   @map("occurred_at") @db.Timestamptz(3)
+  /// What the figure is for, such as "job:123", so that the same cost is never recorded twice.
+  reference    String
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([source, reference])
+  @@index([githubRunId, runAttempt])
+  @@index([orgId, occurredAt])
+  @@map("cost_entry")
 }

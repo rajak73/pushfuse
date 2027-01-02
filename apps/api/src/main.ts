@@ -1,6 +1,7 @@
 import { REDACTED, buildApp } from './app.ts';
 import { type Config, ConfigError, loadConfig } from './config.ts';
 import { createDb } from './db.ts';
+import { runWorker } from './webhooks/worker.ts';
 
 /** A setting that is missing or wrong stops the start with one line that names it, not a stack trace. */
 function configOrExit(): Config {
@@ -17,15 +18,18 @@ const config = configOrExit();
 const db = createDb(config.databaseUrl);
 const app = await buildApp({ config, db, logger: { level: config.logLevel, redact: REDACTED } });
 
-// Finish the requests in flight, then let go of the database.
+const stopWorker = new AbortController();
+const worker = config.worker ? runWorker(db, app.log.child({ worker: 'webhooks' }), stopWorker.signal) : Promise.resolve();
+
+// Finish the requests and the delivery in flight, then let go of the database.
 let closing = false;
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     if (closing) return;
     closing = true;
     app.log.info({ signal }, 'shutting down');
-    app
-      .close()
+    stopWorker.abort();
+    Promise.all([app.close(), worker])
       .then(() => db.$disconnect())
       .then(
         () => process.exit(0),

@@ -64,8 +64,13 @@ export async function testDatabase(t: TestContext): Promise<TestDatabase> {
   return { db, url: url.toString() };
 }
 
+/** The webhook secret every test signs with. */
+export const WEBHOOK_SECRET = 'test-webhook-secret-0123456789';
+
 export const testConfig = (over: Partial<Config> = {}): Config => ({
   databaseUrl: 'postgresql://unused',
+  webhookSecret: WEBHOOK_SECRET,
+  worker: false,
   host: '127.0.0.1',
   port: 0,
   logLevel: 'silent',

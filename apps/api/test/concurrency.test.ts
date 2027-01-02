@@ -4,7 +4,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { releasePath } from '@pushfuse/core/api';
 import type { FastifyInstance } from 'fastify';
 import { type Db, createDb } from '../src/db.ts';
+import { drain } from '../src/webhooks/worker.ts';
 import { budget, decision, setup, untilAnswered } from './asking.ts';
+import { deliver, workflowJobEvent, workflowRunEvent } from './github.ts';
 import { type RunClaims, runToken } from './oidc.ts';
 
 const PARALLEL = 50;
@@ -164,4 +166,36 @@ test('a run that asks while another run of its push gives the push back finds th
   assert.equal((await released).statusCode, 200);
   assert.equal((await asked).verdict, 'allow');
   assert.deepEqual(await assertPushesAgree(db), [1, 1]);
+});
+
+test('a run that finishes while its decision is still being made is settled at what it holds', async (t) => {
+  const { app, db, url } = await setup(t);
+  await twoBudgets(db);
+  // Another push makes the windows, so that they can be held. The run's job finishes before the run does.
+  await decision(app, ci(1));
+  assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id: 9001, runId: ci(0).runId }))).statusCode, 202);
+  await drain(db);
+  const blocker = createDb(url);
+  t.after(() => blocker.$disconnect());
+
+  // Hold every window, so that the decision waits in the first one while the run's completed webhook is applied.
+  const [asked, drained] = await blocker.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM budget_window FOR UPDATE`;
+      const asking = decision(app, ci(0));
+      await untilWaiting(db, 1);
+      assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id: ci(0).runId, headSha: sha(0) }))).statusCode, 202);
+      const draining = drain(db);
+      await untilWaiting(db, 2);
+      return [asking, draining] as const;
+    },
+    { timeout: 15_000 },
+  );
+  assert.equal((await asked).verdict, 'allow');
+  await drained;
+  assert.equal(await db.webhookDelivery.count({ where: { status: { not: 'done' } } }), 0);
+  const held = await db.reservation.findMany({ where: { githubRunId: BigInt(ci(0).runId!) }, select: { status: true, usdMicros: true } });
+  assert.deepEqual(held, [{ status: 'committed', usdMicros: 24_000n }]);
+  const windows = await db.budgetWindow.findMany({ orderBy: { budgetId: 'asc' }, select: { usedUsdMicros: true } });
+  assert.deepEqual(windows, [{ usedUsdMicros: 24_000n }, { usedUsdMicros: 24_000n }]);
 });

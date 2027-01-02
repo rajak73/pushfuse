@@ -56,10 +56,11 @@ export const decide = (db: Db, asker: Asker, input: DecisionInput): Promise<Deci
 async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Decided> {
   const { run } = asker;
   // Requests with the same key, or from the same run attempt, wait for each other here, so the later one finds the
-  // earlier one's answer. Runs of the same push wait for each other, and for a release of one, so that exactly one
-  // of them counts the push. The locks are taken in this order by every transaction, so none waits in a circle.
+  // earlier one's answer, and settling the run attempt waits for them. Runs of the same push wait for each other, and
+  // for a release of one, so that exactly one of them counts the push. The locks are taken in this order by every
+  // transaction, so none waits in a circle.
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('key:' || ${asker.repositoryId}::text || ':' || ${input.key}::text, 0))`;
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('run:' || ${asker.repositoryId}::text || ':' || ${String(run.runId)}::text || ':' || ${run.runAttempt}::int, 0))`;
+  await lockRun(tx, asker.repositoryId, run.runId, run.runAttempt);
   const { branch, push } = await countedAs(tx, asker);
   await lockPush(tx, push);
   const byKey = await tx.decision.findUnique({
@@ -195,6 +196,11 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
     });
   }
   return { response, replayed: false };
+}
+
+/** Wait for every other transaction of the same run attempt: another request of it, or settling it. */
+export async function lockRun(tx: Tx, repositoryId: string, runId: bigint, runAttempt: number): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('run:' || ${repositoryId}::text || ':' || ${String(runId)}::text || ':' || ${runAttempt}::int, 0))`;
 }
 
 /** Wait for every other transaction that counts or gives back the same push. */

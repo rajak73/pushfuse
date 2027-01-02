@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import { HttpProblem } from '../problem.ts';
-import { branchCounted, budgetsFor, lockPush, pullRequestBranch, windowFor } from './decide.ts';
+import { branchCounted, budgetsFor, lockPush, lockRun, pullRequestBranch, windowFor } from './decide.ts';
 import { windowStart } from './windows.ts';
 
 interface Held {
@@ -32,6 +32,9 @@ const windowsOf = (tx: Tx, reservationId: string) => tx.$queryRaw<HeldWindow[]>`
  * now. Settling again with the same ledger changes nothing.
  */
 export async function settleRun(tx: Tx, repositoryId: string, runId: bigint, runAttempt: number, after: 'run' | 'job'): Promise<void> {
+  // A decision for this run attempt may be under way. Wait for it, so that a run that asked is settled at what it
+  // holds, and never entered besides as one that held nothing.
+  await lockRun(tx, repositoryId, runId, runAttempt);
   let [reservation] = await tx.$queryRaw<Held[]>`
     SELECT id, usd_micros AS "usdMicros", status::text AS status, measured_at AS "measuredAt" FROM reservation
     WHERE repository_id = ${repositoryId}::uuid AND github_run_id = ${runId} AND run_attempt = ${runAttempt}

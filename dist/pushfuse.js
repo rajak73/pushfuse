@@ -9801,7 +9801,7 @@ var commands = {
 };
 var name = positionals[0] ?? (opt.help || opt.version ? "" : "scan");
 try {
-  if (opt.version) print("1.2.0");
+  if (opt.version) print("1.3.0");
   else if (opt.help || name === "help") print(HELP);
   else if (opt.here && name !== "scan") throw new UserError("--here is only for scan");
   else if (!Object.hasOwn(commands, name)) throw new UserError(`there is no "${name}" command, see pushfuse --help`);

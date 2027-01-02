@@ -15,6 +15,7 @@ interface Claimed {
   event: string;
   payload: unknown;
   attempts: number;
+  receivedAt: Date;
 }
 
 /**
@@ -28,13 +29,13 @@ export async function processNext(db: Db, log?: FastifyBaseLogger): Promise<bool
     return await db.$transaction(
       async (tx) => {
         [claimed] = await tx.$queryRaw<Claimed[]>`
-          SELECT id, event, payload, attempts FROM webhook_delivery
+          SELECT id, event, payload, attempts, received_at AS "receivedAt" FROM webhook_delivery
           WHERE status = 'pending' AND next_attempt_at <= now()
           ORDER BY received_at, id
           LIMIT 1
           FOR UPDATE SKIP LOCKED`;
         if (!claimed) return false;
-        await handle(tx, claimed.event, claimed.payload);
+        await handle(tx, claimed.event, claimed.payload, claimed.receivedAt);
         await tx.$executeRaw`
           UPDATE webhook_delivery SET status = 'done', attempts = attempts + 1, processed_at = now(), error = NULL
           WHERE id = ${claimed.id}::uuid`;

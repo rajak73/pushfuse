@@ -1,6 +1,7 @@
 import type { RunIdentity } from './auth/oidc.ts';
 import type { Asker } from './budgets/decide.ts';
 import type { Db, Tx } from './db.ts';
+import type { Prisma } from './generated/prisma/client.ts';
 import { HttpProblem } from './problem.ts';
 import type { Account, InstallationInfo, RepositoryInfo } from './webhooks/payloads.ts';
 
@@ -16,16 +17,26 @@ export async function upsertOrg(tx: Tx, account: Account): Promise<string> {
   return id;
 }
 
-/** The installation as an installation webhook describes it. */
-export async function syncInstallation(tx: Tx, orgId: string, info: InstallationInfo, removedAt: Date | null): Promise<string> {
-  const fields = { orgId, permissions: info.permissions, suspendedAt: info.suspendedAt, removedAt };
-  const { id } = await tx.installation.upsert({
-    where: { githubInstallationId: info.id },
-    create: { githubInstallationId: info.id, ...fields },
-    update: fields,
-    select: { id: true },
+/** Rows that no installation webhook newer than the one that reached the server at `at` has set. */
+const notNewerThan = (at: Date) => ({ OR: [{ syncedAt: null }, { syncedAt: { lte: at } }] });
+
+/**
+ * The installation as an installation webhook describes it, which reached the server at `at`. A webhook that
+ * reached it earlier than the one the row holds changes nothing, so one that failed and is tried again, after
+ * the next one went through, cannot suspend an account again or bring back an uninstalled App.
+ */
+export async function syncInstallation(tx: Tx, orgId: string, info: InstallationInfo, removedAt: Date | null, at: Date): Promise<string> {
+  const id = await knownInstallation(tx, orgId, info.id);
+  await tx.installation.updateMany({
+    where: { id, ...notNewerThan(at) },
+    data: { orgId, permissions: info.permissions, suspendedAt: info.suspendedAt, removedAt, syncedAt: at },
   });
   return id;
+}
+
+/** Say whether the installation can see the repositories, unless a webhook that reached the server later said otherwise. */
+export async function setRemoved(tx: Tx, where: Prisma.RepositoryWhereInput, removedAt: Date | null, at: Date): Promise<void> {
+  await tx.repository.updateMany({ where: { ...where, ...notNewerThan(at) }, data: { removedAt, syncedAt: at } });
 }
 
 /**
@@ -43,10 +54,10 @@ export async function knownInstallation(tx: Tx, orgId: string, githubInstallatio
 }
 
 /**
- * The repository's row. `restore` is for the installation webhooks, which say that the App can see it now. Workflow
- * webhooks never restore a repository that was taken out of the installation.
+ * The repository's row. Only an installation webhook says whether the App can see it, with setRemoved, so a
+ * workflow webhook never brings back a repository that was taken out of the installation.
  */
-export async function upsertRepository(tx: Tx, orgId: string, installationId: string, repo: RepositoryInfo, restore: boolean): Promise<string> {
+export async function upsertRepository(tx: Tx, orgId: string, installationId: string, repo: RepositoryInfo): Promise<string> {
   const fields = {
     orgId,
     installationId,
@@ -57,7 +68,7 @@ export async function upsertRepository(tx: Tx, orgId: string, installationId: st
   const { id } = await tx.repository.upsert({
     where: { githubRepoId: repo.id },
     create: { githubRepoId: repo.id, ...fields },
-    update: restore ? { ...fields, removedAt: null } : fields,
+    update: fields,
     select: { id: true },
   });
   return id;

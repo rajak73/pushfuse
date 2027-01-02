@@ -50,6 +50,9 @@ model Installation {
   suspendedAt          DateTime?    @map("suspended_at") @db.Timestamptz(3)
   /// Set when the account uninstalled the App. Its data stays until it is deleted on purpose.
   removedAt            DateTime?    @map("removed_at") @db.Timestamptz(3)
+  /// When the installation webhook that set the fields above reached the server. One that reached it earlier and
+  /// is applied later, as when it failed and is tried again, changes nothing.
+  syncedAt             DateTime?    @map("synced_at") @db.Timestamptz(3)
   createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt            DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
   repositories         Repository[]
@@ -72,6 +75,9 @@ model Repository {
   defaultBranch  String?       @map("default_branch")
   /// Set when the repository was taken out of the installation.
   removedAt      DateTime?     @map("removed_at") @db.Timestamptz(3)
+  /// When the installation webhook that last set removedAt reached the server, so that an earlier one that is
+  /// applied later changes nothing.
+  syncedAt       DateTime?     @map("synced_at") @db.Timestamptz(3)
   createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
   workflowRuns   WorkflowRun[]

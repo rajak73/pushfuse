@@ -59,7 +59,7 @@ The worker then applies each delivery in one transaction with everything it chan
 | `workflow_run` | The run attempt. A delivery older than the stored one changes nothing, as GitHub does not promise the order |
 | `workflow_job` | The job, and once it completes, what it cost in the cost ledger, measured the way GitHub bills it and at the price list in `@pushfuse/core`, once per job |
 
-Other events are marked done and change nothing. A delivery that fails is tried again after 30 seconds, then twice as long each time up to an hour; after 8 attempts, or at once when the payload lacks a field the server needs, it is left as `failed` with the reason in `webhook_delivery.error`. To try one again:
+Other events are marked done and change nothing. An installation webhook that reached the server before the one whose state it holds, as one that failed and is tried again after the next went through, changes nothing. A delivery that fails is tried again after 30 seconds, then twice as long each time up to an hour; after 8 attempts, or at once when the payload lacks a field the server needs, it is left as `failed` with the reason in `webhook_delivery.error`. To try one again:
 
 ```sql
 UPDATE webhook_delivery SET status = 'pending', attempts = 0, next_attempt_at = now() WHERE delivery_id = '<X-GitHub-Delivery>';
@@ -144,6 +144,7 @@ A decision counts only in the budgets of the account and repository the token na
 - Only tokens from github.com are taken. GitHub Enterprise Server and GitHub Enterprise Cloud with data residency sign with other issuers, which the server does not trust yet.
 - The server decides only for runs that ask it. A workflow that leaves the action out, or a branch that changes the workflow, is not stopped by a budget, though what it costs counts in the budgets.
 - The hold is only as good as the history. A workflow with no finished run yet holds what the repository's other workflows cost, and a repository with no finished run holds nothing, so the first runs of a new repository can pass a dollar budget together.
+- When an installation goes from all repositories to selected ones, GitHub does not say which were left out, so the server goes on answering for them until the App can list its repositories, with the App enforcement of a later phase.
 - An answer shows each budget that applied, with its usage, to the run that asked. An org budget's usage is therefore visible to the workflows of every repository the App is installed on.
 - The server has no rate limit of its own. Put it behind a proxy that has one.
 

@@ -46,7 +46,9 @@ export interface Signing {
 export async function runToken(run: RunClaims = {}, signing: Signing = {}): Promise<string> {
   const { repository = 'acme/app', repositoryId = 9001, owner = 'acme', ownerId = 501, runId = 7001, attempt = 1, branch = 'main', sha = SHA, event = 'push', headRef, workflow = 'ci.yml' } = run;
   const pullRequest = event === 'pull_request' || event === 'pull_request_target';
-  const ref = pullRequest ? 'refs/pull/7/merge' : `refs/heads/${branch}`;
+  // As GitHub makes them: a pull_request run is for the merge branch, and its sha is the merge commit; a
+  // pull_request_target run is for the default branch, and its sha is that branch's latest commit.
+  const ref = event === 'pull_request' ? 'refs/pull/7/merge' : event === 'pull_request_target' ? 'refs/heads/main' : `refs/heads/${branch}`;
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({
     jti: randomUUID(),
@@ -68,7 +70,7 @@ export async function runToken(run: RunClaims = {}, signing: Signing = {}): Prom
     base_ref: pullRequest ? 'main' : '',
     event_name: event,
     ref_protected: 'false',
-    ref_type: pullRequest ? '' : 'branch',
+    ref_type: 'branch',
     workflow_ref: `${repository}/.github/workflows/${workflow}@${ref}`,
     workflow_sha: sha,
     job_workflow_ref: `${repository}/.github/workflows/${workflow}@${ref}`,

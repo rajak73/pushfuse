@@ -15,6 +15,7 @@ interface Claimed {
   event: string;
   payload: unknown;
   attempts: number;
+  receivedAt: Date;
 }
 
 /**
@@ -28,13 +29,13 @@ export async function processNext(db: Db, log?: FastifyBaseLogger): Promise<bool
     return await db.$transaction(
       async (tx) => {
         [claimed] = await tx.$queryRaw<Claimed[]>`
-          SELECT id, event, payload, attempts FROM webhook_delivery
+          SELECT id, event, payload, attempts, received_at AS "receivedAt" FROM webhook_delivery
           WHERE status = 'pending' AND next_attempt_at <= now()
           ORDER BY received_at, id
           LIMIT 1
           FOR UPDATE SKIP LOCKED`;
         if (!claimed) return false;
-        await handle(tx, claimed.event, claimed.payload);
+        await handle(tx, claimed.event, claimed.payload, claimed.receivedAt);
         await tx.$executeRaw`
           UPDATE webhook_delivery SET status = 'done', attempts = attempts + 1, processed_at = now(), error = NULL
           WHERE id = ${claimed.id}::uuid`;
@@ -63,26 +64,39 @@ async function recordFailure(db: Db, delivery: Claimed, error: unknown): Promise
     WHERE id = ${delivery.id}::uuid AND status = 'pending'`;
 }
 
-/** Process every due delivery, or stop after the current one once the signal says so. Returns how many were taken. */
-export async function drain(db: Db, log?: FastifyBaseLogger, signal?: AbortSignal): Promise<number> {
+/** How many deliveries a worker takes in one turn, before it commits the reservations that expired. */
+export const BATCH = 100;
+
+/**
+ * Process every due delivery, or at most `max`, or stop after the current one once the signal says so. Returns how
+ * many were taken.
+ */
+export async function drain(db: Db, log?: FastifyBaseLogger, signal?: AbortSignal, max = Number.POSITIVE_INFINITY): Promise<number> {
   let taken = 0;
-  while (!signal?.aborted && (await processNext(db, log))) taken++;
+  while (taken < max && !signal?.aborted && (await processNext(db, log))) taken++;
   return taken;
 }
 
 /**
- * Drain, wait, and drain again until the signal says stop, and commit reservations whose runs were not heard of
- * again in time. A database outage is logged and waited out.
+ * One turn of the worker: a batch of deliveries, then the reservations whose runs were not heard of again in time.
+ * The batch keeps a backlog from holding those up. Returns true when the batch was full, so more may be waiting.
  */
+export async function workOnce(db: Db, log: FastifyBaseLogger, signal?: AbortSignal, now = new Date(), batch = BATCH): Promise<boolean> {
+  const taken = await drain(db, log, signal, batch);
+  const expired = await expireReservations(db, now);
+  if (expired) log.info({ expired }, 'reservations expired at their estimate');
+  return taken === batch;
+}
+
+/** Take turns until the signal says stop, waiting between them when nothing is left. A database outage is logged and waited out. */
 export async function runWorker(db: Db, log: FastifyBaseLogger, signal: AbortSignal, intervalMs = 1000): Promise<void> {
   while (!signal.aborted) {
+    let more = false;
     try {
-      await drain(db, log, signal);
-      const expired = await expireReservations(db, new Date());
-      if (expired) log.info({ expired }, 'reservations expired at their estimate');
+      more = await workOnce(db, log, signal);
     } catch (error) {
       log.error({ err: error }, 'webhook worker could not reach the database');
     }
-    await sleep(intervalMs, undefined, { signal }).catch(() => undefined);
+    if (!more) await sleep(intervalMs, undefined, { signal }).catch(() => undefined);
   }
 }

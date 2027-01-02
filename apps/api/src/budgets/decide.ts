@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { BudgetUse, DecisionResponse } from '@pushfuse/core/api';
 import { fromMicros, usd } from '@pushfuse/core/money';
 import type { RunIdentity } from '../auth/oidc.ts';
-import { type Db, type Tx, retrying } from '../db.ts';
+import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import type { Budget } from '../generated/prisma/client.ts';
 import { HttpProblem } from '../problem.ts';
 import { periodAdjective, windowStart } from './windows.ts';
@@ -51,17 +51,16 @@ interface Counter {
  * many runs ask at once, the ones that fit get through and the rest are refused: a limit is never passed.
  */
 export const decide = (db: Db, asker: Asker, input: DecisionInput): Promise<Decided> =>
-  retrying(() => db.$transaction((tx) => decideIn(tx, asker, input), { maxWait: 10_000, timeout: 20_000 }));
+  retrying(() => db.$transaction((tx) => decideIn(tx, asker, input), REQUEST_TRANSACTION));
 
 async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Decided> {
   const { run } = asker;
-  // What the push limits count: every workflow and re-run of one push counts once.
-  const push = `${run.repositoryId}:${run.branch ?? run.ref}:${run.sha}`;
   // Requests with the same key, or from the same run attempt, wait for each other here, so the later one finds the
   // earlier one's answer. Runs of the same push wait for each other, and for a release of one, so that exactly one
   // of them counts the push. The locks are taken in this order by every transaction, so none waits in a circle.
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('key:' || ${asker.repositoryId}::text || ':' || ${input.key}::text, 0))`;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('run:' || ${asker.repositoryId}::text || ':' || ${String(run.runId)}::text || ':' || ${run.runAttempt}::int, 0))`;
+  const { branch, push } = await countedAs(tx, asker);
   await lockPush(tx, push);
   const byKey = await tx.decision.findUnique({
     where: { repositoryId_idempotencyKey: { repositoryId: asker.repositoryId, idempotencyKey: input.key } },
@@ -79,7 +78,7 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
     }));
   if (earlier) return { response: earlier.response as unknown as DecisionResponse, replayed: true };
 
-  const budgets = await applicableBudgets(tx, asker);
+  const budgets = await budgetsFor(tx, asker.orgId, asker.repositoryId, branch);
   const history = await historyEstimate(tx, asker.repositoryId, run.workflowPath);
   const asked = BigInt(input.estimateUsdMicros ?? 0);
   // A low estimate from the caller cannot get a run past a budget: the larger of the two is held.
@@ -91,7 +90,7 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
   for (const budget of budgets) {
     const counter: Counter = {
       budget,
-      branch: budget.scope === 'branch' ? run.branch! : '',
+      branch: budget.scope === 'branch' ? branch! : '',
       windowStart: windowStart(budget.period, input.now),
       usedUsdMicros: 0n,
       pushes: 0,
@@ -134,7 +133,7 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
     // Nothing of this run is kept: no dollars, no push, no window it made.
     await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT reserve');
     const stopped = stop.id;
-    uses = await currentCounters(tx, budgets, run.branch, input.now);
+    uses = await currentCounters(tx, budgets, branch, input.now);
     verdict = 'block';
     rule = `budget:${stopped}`;
     explanation = blocked(uses.find((c) => c.budget.id === stopped)!, amount, run);
@@ -159,6 +158,7 @@ async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Dec
     workflow: run.workflowPath,
     runId: String(run.runId),
     runAttempt: run.runAttempt,
+    push,
   };
   await tx.decision.create({
     data: {
@@ -202,26 +202,77 @@ export async function lockPush(tx: Tx, push: string): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('push:' || ${push}::text, 0))`;
 }
 
+/** What a run counts as in its budgets. */
+interface Counted {
+  /** The branch its branch budgets count it on, or null when none does: on the default branch, and for a tag. */
+  branch: string | null;
+  /** The push it counts as, "<repository id>:<branch>:<commit>", the same for every workflow and re-run of one push. */
+  push: string;
+}
+
+/** The run as the workflow_run webhook told the server of it, if it has. */
+export interface StoredRun {
+  headBranch: string | null;
+  headSha: string;
+  /** owner/name, null when the fork is gone. */
+  headRepository: string | null;
+}
+
 /**
- * The budgets that apply to the run, in id order. Every transaction takes the window rows in this order, so two
- * decisions never wait on each other in a circle.
+ * The branch a run's branch budgets count it on. A branch budget counts every branch but the default one, and a
+ * pull request always, whatever its head branch is called. When the server does not know the default branch yet,
+ * it counts the branch too, because a budget that applies too often is safer than one that is skipped.
  */
-function applicableBudgets(tx: Tx, { orgId, repositoryId, defaultBranch, run }: Asker): Promise<Budget[]> {
-  // A branch budget counts every branch but the default one. When the server does not know the default branch
-  // yet, it counts the branch too, because a budget that applies too often is safer than one that is skipped.
-  const branchBudgets = run.branch !== null && run.branch !== defaultBranch;
+export const branchCounted = (branch: string | null, pullRequest: boolean, defaultBranch: string | null): string | null =>
+  branch !== null && (pullRequest || branch !== defaultBranch) ? branch : null;
+
+/**
+ * The branch a run of a pull request counts on: the head branch, named with its fork when it comes from one, so
+ * that a fork's "main" is neither the default branch nor any branch of the repository itself.
+ */
+export const pullRequestBranch = (stored: StoredRun, repository: string): string | null =>
+  stored.headBranch !== null && stored.headRepository !== null && stored.headRepository !== repository ? `${stored.headRepository}:${stored.headBranch}` : stored.headBranch;
+
+/**
+ * What a run that asks counts as, the way the action counts it: the branch and the commit that were pushed. For a
+ * push, a schedule or a dispatch the token names them. For a pull request it names the merge commit GitHub makes,
+ * or the default branch's latest commit for pull_request_target, so the head comes from the run's workflow_run
+ * webhook instead. Until that is in, the run counts as a push of its own: too often, never not at all.
+ */
+async function countedAs(tx: Tx, { repositoryId, defaultBranch, run }: Asker): Promise<Counted> {
+  const counted = (branch: string | null, commit: string): Counted => ({
+    branch: branchCounted(branch, run.pullRequest, defaultBranch),
+    push: `${run.repositoryId}:${branch ?? run.ref}:${commit}`,
+  });
+  if (!run.pullRequest) return counted(run.branch, run.sha);
+  // Every attempt of a run is for the same commit.
+  const stored = await tx.workflowRun.findFirst({
+    where: { repositoryId, githubRunId: run.runId },
+    select: { headBranch: true, headSha: true, headRepository: true },
+  });
+  if (stored) return counted(pullRequestBranch(stored, run.repository), stored.headSha);
+  // Each push gives a pull_request run a merge commit of its own, but the pull_request_target runs of every push
+  // share the default branch's commit, so those are told apart by their run.
+  return counted(run.branch, run.event === 'pull_request_target' ? `run-${run.runId}` : run.sha);
+}
+
+/**
+ * The budgets that apply to a run of the repository, in id order: the branch budgets only when the run counts on a
+ * branch. Every transaction takes the window rows in this order, so two never wait on each other in a circle.
+ */
+export function budgetsFor(tx: Tx, orgId: string, repositoryId: string, branch: string | null): Promise<Budget[]> {
   return tx.budget.findMany({
     where: {
       orgId,
       disabledAt: null,
-      OR: [{ scope: 'org' }, { scope: 'repository', repositoryId }, ...(branchBudgets ? [{ scope: 'branch' as const, repositoryId }] : [])],
+      OR: [{ scope: 'org' }, { scope: 'repository', repositoryId }, ...(branch !== null ? [{ scope: 'branch' as const, repositoryId }] : [])],
     },
     orderBy: { id: 'asc' },
   });
 }
 
 /** The window's row, made the first time a run falls in it. */
-async function windowFor(tx: Tx, orgId: string, c: Counter): Promise<string> {
+export async function windowFor(tx: Tx, orgId: string, c: { budget: Budget; branch: string; windowStart: Date }): Promise<string> {
   await tx.$executeRaw`
     INSERT INTO budget_window (org_id, budget_id, branch, window_start) VALUES (${orgId}::uuid, ${c.budget.id}::uuid, ${c.branch}, ${c.windowStart})
     ON CONFLICT (budget_id, branch, window_start) DO NOTHING`;
@@ -244,22 +295,31 @@ async function currentCounters(tx: Tx, budgets: Budget[], branch: string | null,
 }
 
 /**
- * The average measured cost of the last finished runs of the same workflow in the same repository. A run whose
- * jobs all ran free counts as $0.
+ * The average measured cost of the last runs of the same workflow in the same repository that ran to the end, or
+ * of any of its workflows when this one has none yet. Runs that were cancelled or skipped, or that a budget
+ * stopped, cost only part of a run, so they are left out. A run whose jobs all ran free counts as $0.
  */
 async function historyEstimate(tx: Tx, repositoryId: string, workflowPath: string): Promise<bigint> {
-  const [row] = await tx.$queryRaw<{ estimate: bigint | null }[]>`
-    SELECT ceil(avg(total))::bigint AS estimate FROM (
-      SELECT coalesce(sum(c.usd_micros), 0) AS total
-      FROM workflow_run r
-      LEFT JOIN cost_entry c
-        ON c.repository_id = r.repository_id AND c.github_run_id = r.github_run_id AND c.run_attempt = r.run_attempt AND c.source = 'measured'
-      WHERE r.repository_id = ${repositoryId}::uuid AND r.workflow_path = ${workflowPath} AND r.status = 'completed'
-      GROUP BY r.id
-      ORDER BY r.github_updated_at DESC
-      LIMIT ${HISTORY_RUNS}
-    ) recent`;
-  return row?.estimate ?? 0n;
+  const average = async (workflow: string | null) => {
+    const [row] = await tx.$queryRaw<{ estimate: bigint | null }[]>`
+      SELECT ceil(avg(total))::bigint AS estimate FROM (
+        SELECT (
+          SELECT coalesce(sum(c.usd_micros), 0) FROM cost_entry c
+          WHERE c.repository_id = r.repository_id AND c.github_run_id = r.github_run_id AND c.run_attempt = r.run_attempt AND c.source = 'measured'
+        ) AS total
+        FROM workflow_run r
+        WHERE r.repository_id = ${repositoryId}::uuid AND (${workflow}::text IS NULL OR r.workflow_path = ${workflow}::text)
+          AND r.status = 'completed' AND coalesce(r.conclusion, '') NOT IN ('cancelled', 'skipped')
+          AND NOT EXISTS (
+            SELECT 1 FROM decision d
+            WHERE d.repository_id = r.repository_id AND d.github_run_id = r.github_run_id AND d.run_attempt = r.run_attempt
+              AND d.verdict IN ('block', 'require-approval'))
+        ORDER BY r.github_updated_at DESC
+        LIMIT ${HISTORY_RUNS}
+      ) recent`;
+    return row?.estimate ?? null;
+  };
+  return (await average(workflowPath)) ?? (await average(null)) ?? 0n;
 }
 
 const passed = (c: Counter): boolean =>

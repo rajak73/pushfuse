@@ -1,6 +1,8 @@
-import { type Db, type Tx, retrying } from '../db.ts';
+import { randomUUID } from 'node:crypto';
+import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import { HttpProblem } from '../problem.ts';
-import { lockPush } from './decide.ts';
+import { branchCounted, budgetsFor, lockPush, pullRequestBranch, windowFor } from './decide.ts';
+import { windowStart } from './windows.ts';
 
 interface Held {
   id: string;
@@ -26,14 +28,20 @@ const windowsOf = (tx: Tx, reservationId: string) => tx.$queryRaw<HeldWindow[]>`
 /**
  * Put what a run was measured to cost in place of what it held, in every window it holds. `run` is for the
  * workflow_run webhook that says the run completed; `job` for a job that completed after that, whose cost then
- * comes on top. Settling again with the same ledger changes nothing.
+ * comes on top. A run that was released still counts what its jobs cost, and one that held nothing is entered
+ * now. Settling again with the same ledger changes nothing.
  */
 export async function settleRun(tx: Tx, repositoryId: string, runId: bigint, runAttempt: number, after: 'run' | 'job'): Promise<void> {
-  const [reservation] = await tx.$queryRaw<Held[]>`
+  let [reservation] = await tx.$queryRaw<Held[]>`
     SELECT id, usd_micros AS "usdMicros", status::text AS status, measured_at AS "measuredAt" FROM reservation
     WHERE repository_id = ${repositoryId}::uuid AND github_run_id = ${runId} AND run_attempt = ${runAttempt}
     FOR UPDATE`;
-  if (!reservation || reservation.status === 'released') return;
+  if (!reservation) {
+    // A run that still goes on may yet ask, from a job that has not started.
+    if (after === 'job') return;
+    reservation = await enterUnreserved(tx, repositoryId, runId, runAttempt);
+    if (!reservation) return;
+  }
   // A job that finishes while the run still goes on is settled with the run.
   if (after === 'job' && reservation.measuredAt === null) return;
 
@@ -45,8 +53,59 @@ export async function settleRun(tx: Tx, repositoryId: string, runId: bigint, run
   }
   await tx.$executeRaw`UPDATE reservation_window SET usd_micros = ${measured} WHERE reservation_id = ${reservation.id}::uuid`;
   await tx.$executeRaw`
-    UPDATE reservation SET usd_micros = ${measured}, status = 'committed', measured_at = now(), updated_at = now()
+    UPDATE reservation SET usd_micros = ${measured}, status = CASE WHEN status = 'released' THEN status ELSE 'committed' END,
+      measured_at = now(), updated_at = now()
     WHERE id = ${reservation.id}::uuid`;
+}
+
+/** The events whose runs are for a pull request, as the workflow_run webhook names them. */
+const PULL_REQUEST_RUNS = new Set(['pull_request', 'pull_request_target', 'pull_request_review', 'pull_request_review_comment']);
+
+/**
+ * Enter a run attempt that finished holding nothing: one that never asked, as when only its failed jobs are run
+ * again and the job that asks is not one of them, or when its workflow leaves the action out; or one that a budget
+ * stopped. What its jobs cost counts all the same, in every budget that applies to it and in the windows it started
+ * in, so that the runs that do ask see it. It counts no push, as only a run that asks does.
+ */
+async function enterUnreserved(tx: Tx, repositoryId: string, runId: bigint, runAttempt: number): Promise<Held | undefined> {
+  const run = await tx.workflowRun.findUnique({
+    where: { githubRunId_runAttempt: { githubRunId: runId, runAttempt } },
+    select: {
+      repositoryId: true,
+      event: true,
+      headBranch: true,
+      headSha: true,
+      headRepository: true,
+      startedAt: true,
+      createdAt: true,
+      repository: { select: { orgId: true, fullName: true, defaultBranch: true } },
+    },
+  });
+  if (!run || run.repositoryId !== repositoryId) return undefined;
+  const { orgId, fullName, defaultBranch } = run.repository;
+  const pullRequest = PULL_REQUEST_RUNS.has(run.event);
+  const branch = branchCounted(pullRequest ? pullRequestBranch(run, fullName) : run.headBranch, pullRequest, defaultBranch);
+  const at = run.startedAt ?? run.createdAt;
+  const windows: string[] = [];
+  for (const budget of await budgetsFor(tx, orgId, repositoryId, branch)) {
+    windows.push(await windowFor(tx, orgId, { budget, branch: budget.scope === 'branch' ? branch! : '', windowStart: windowStart(budget.period, at) }));
+  }
+  const id = randomUUID();
+  await tx.reservation.create({
+    data: {
+      id,
+      orgId,
+      repositoryId,
+      githubRunId: runId,
+      runAttempt,
+      usdMicros: 0n,
+      estimateUsdMicros: 0n,
+      status: 'committed',
+      expiresAt: at,
+      windows: { create: windows.map((windowId) => ({ orgId, windowId, usdMicros: 0n, push: '', countsPush: false })) },
+    },
+  });
+  return { id, usdMicros: 0n, status: 'committed', measuredAt: null };
 }
 
 export interface Releaser {
@@ -58,7 +117,8 @@ export interface Releaser {
 /**
  * Give back what a run holds, when it will not run after all: its dollars, and its push unless another run of the
  * same push still holds it. Only the run that holds the reservation may release it; to anyone else it does not
- * exist. Releasing twice is the same as once. A run that finished keeps what it cost.
+ * exist. Releasing twice is the same as once. A run that finished keeps what it cost, and what the jobs of a
+ * released run cost still counts once they finish.
  */
 export const release = (db: Db, reservationId: string, by: Releaser): Promise<void> =>
   retrying(() =>
@@ -71,7 +131,7 @@ export const release = (db: Db, reservationId: string, by: Releaser): Promise<vo
       if (reservation.status === 'released') return;
       if (reservation.status === 'committed') throw new HttpProblem(409, 'Conflict', 'The run already finished, so what it cost stays counted.');
       await giveBack(tx, reservation.id);
-    }),
+    }, REQUEST_TRANSACTION),
   );
 
 async function giveBack(tx: Tx, reservationId: string): Promise<void> {

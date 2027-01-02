@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { createDb } from '../src/db.ts';
 import { MAX_ATTEMPTS, drain } from '../src/webhooks/worker.ts';
@@ -81,6 +82,31 @@ test('installation webhooks keep the account, the installation and its repositor
     ],
   );
   assert.equal(await db.org.count(), 1);
+  assert.equal(await db.webhookDelivery.count({ where: { status: { not: 'done' } } }), 0);
+});
+
+test('an installation webhook applied late, as one that failed and is tried again, never undoes a newer one', async (t) => {
+  const setup = await testApp(t);
+  const { db } = setup;
+  await receive(setup, ['installation', installationEvent('created', [APP, SITE])]);
+  /** Deliver a webhook that fails at first, and is tried again only once the next one is in. */
+  const late = async (event: string, payload: object, next: [string, object]) => {
+    const id = randomUUID();
+    assert.equal((await deliver(setup.app, event, payload, { id })).statusCode, 202);
+    await db.webhookDelivery.update({ where: { deliveryId: id }, data: { attempts: 1, error: 'connection reset', nextAttemptAt: new Date(Date.now() + 60_000) } });
+    await receive(setup, next);
+    await db.webhookDelivery.update({ where: { deliveryId: id }, data: { nextAttemptAt: due() } });
+    assert.equal(await drain(db), 1);
+  };
+  const site = () => db.repository.findUniqueOrThrow({ where: { githubRepoId: BigInt(SITE.id) } });
+
+  await late('installation', installationEvent('suspend', [], { suspended_at: '2027-01-02T11:00:00Z' }), ['installation', installationEvent('unsuspend')]);
+  assert.equal((await db.installation.findFirstOrThrow()).suspendedAt, null);
+  await late('installation_repositories', installationRepositoriesEvent('removed', [], [SITE]), ['installation_repositories', installationRepositoriesEvent('added', [SITE], [])]);
+  assert.equal((await site()).removedAt, null);
+  await late('installation_repositories', installationRepositoriesEvent('added', [DOCS], []), ['installation', installationEvent('deleted')]);
+  assert.notEqual((await db.installation.findFirstOrThrow()).removedAt, null);
+  assert.notEqual((await site()).removedAt, null);
   assert.equal(await db.webhookDelivery.count({ where: { status: { not: 'done' } } }), 0);
 });
 

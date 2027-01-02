@@ -88,21 +88,37 @@ export interface RunFields {
   conclusion?: string | null;
   updatedAt?: string;
   branch?: string;
+  /** The commit the run is for. For a pull request, its head, whatever commit the run's OIDC token names. */
+  headSha?: string;
+  event?: string;
+  /** owner/name of the repository the head branch lives in, when it is another one than `repo`, such as a fork. */
+  headRepository?: string;
   repo?: Repo;
 }
 
-export const workflowRunEvent = ({ id = 7001, attempt = 1, status = 'completed', conclusion = 'success', updatedAt = '2027-01-02T10:05:00Z', branch = 'main', repo = APP }: RunFields = {}) => ({
+export const workflowRunEvent = ({
+  id = 7001,
+  attempt = 1,
+  status = 'completed',
+  conclusion = 'success',
+  updatedAt = '2027-01-02T10:05:00Z',
+  branch = 'main',
+  headSha = '0123456789abcdef0123456789abcdef01234567',
+  event = 'push',
+  headRepository,
+  repo = APP,
+}: RunFields = {}) => ({
   action: status === 'completed' ? 'completed' : status === 'in_progress' ? 'in_progress' : 'requested',
   workflow_run: {
     id,
     name: 'CI',
     node_id: `WFR_${id}`,
     head_branch: branch,
-    head_sha: '0123456789abcdef0123456789abcdef01234567',
+    head_sha: headSha,
     path: '.github/workflows/ci.yml@refs/heads/main',
     display_title: 'Fix the flaky test',
     run_number: 12,
-    event: 'push',
+    event,
     status,
     conclusion,
     workflow_id: 61,
@@ -112,7 +128,9 @@ export const workflowRunEvent = ({ id = 7001, attempt = 1, status = 'completed',
     run_started_at: '2027-01-02T10:00:00Z',
     actor: SENDER,
     triggering_actor: SENDER,
-    head_repository: { id: repo.id, name: repo.name, full_name: `acme/${repo.name}` },
+    head_repository: headRepository
+      ? { id: repo.id + 100_000, name: headRepository.split('/')[1], full_name: headRepository }
+      : { id: repo.id, name: repo.name, full_name: `acme/${repo.name}` },
   },
   workflow: { id: 61, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
   repository: whole(repo),
@@ -124,6 +142,7 @@ export const workflowRunEvent = ({ id = 7001, attempt = 1, status = 'completed',
 export interface JobFields {
   id?: number;
   runId?: number;
+  attempt?: number;
   status?: string;
   conclusion?: string | null;
   labels?: string[];
@@ -137,6 +156,7 @@ export interface JobFields {
 export const workflowJobEvent = ({
   id = 8001,
   runId = 7001,
+  attempt = 1,
   status = 'completed',
   conclusion = status === 'completed' ? 'success' : null,
   labels = ['ubuntu-latest'],
@@ -149,7 +169,7 @@ export const workflowJobEvent = ({
   workflow_job: {
     id,
     run_id: runId,
-    run_attempt: 1,
+    run_attempt: attempt,
     node_id: `CR_${id}`,
     head_sha: '0123456789abcdef0123456789abcdef01234567',
     head_branch: branch,

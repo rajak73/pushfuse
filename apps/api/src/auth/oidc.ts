@@ -11,10 +11,16 @@ export interface RunIdentity {
   owner: string;
   runId: bigint;
   runAttempt: number;
+  /**
+   * The commit the run checks out. For a pull request it is not the commit that was pushed: a pull_request run gets
+   * the merge commit GitHub makes for it, and a pull_request_target run the latest commit of the default branch.
+   */
   sha: string;
   ref: string;
   /** The pull request's head branch, or the branch that was pushed. Null for a tag. */
   branch: string | null;
+  /** The run is for a pull request: a pull_request or pull_request_target run, or one on its merge branch, such as a review's. */
+  pullRequest: boolean;
   event: string;
   actor: string;
   /** The top-level workflow, as .github/workflows/ci.yml. */
@@ -97,6 +103,7 @@ function identity(payload: JWTPayload): RunIdentity {
     sha: claim(payload, 'sha'),
     ref,
     branch: PULL_REQUEST_EVENTS.has(event) && headRef ? headRef : pushed,
+    pullRequest: PULL_REQUEST_EVENTS.has(event) || ref.startsWith('refs/pull/'),
     event,
     actor: claim(payload, 'actor'),
     workflowPath: workflowRef.slice(repository.length + 1).split('@')[0]!,

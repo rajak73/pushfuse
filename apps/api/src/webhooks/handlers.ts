@@ -1,9 +1,10 @@
 import { settleRun } from '../budgets/settle.ts';
 import type { Tx } from '../db.ts';
 import { recordJobCost } from '../ledger.ts';
-import { knownInstallation, syncInstallation, upsertOrg, upsertRepository } from '../tenants.ts';
+import { knownInstallation, setRemoved, syncInstallation, upsertOrg, upsertRepository } from '../tenants.ts';
 import {
   PayloadError,
+  type RepositoryInfo,
   installation,
   installationId,
   job as readJob,
@@ -16,38 +17,46 @@ import {
 type Fields = Record<string, unknown>;
 
 /**
- * Apply one webhook. Every handler can run twice on the same payload and leave the same rows, because a delivery
- * whose transaction failed is processed again. Events the App does not act on, such as ping, change nothing.
+ * Apply one webhook, which reached the server at `receivedAt`. Every handler can run twice on the same payload and
+ * leave the same rows, because a delivery whose transaction failed is processed again. Events the App does not act
+ * on, such as ping, change nothing.
  */
-export async function handle(tx: Tx, event: string, payload: unknown): Promise<void> {
+export async function handle(tx: Tx, event: string, payload: unknown, receivedAt: Date): Promise<void> {
   const p = payloadObject(payload);
-  if (event === 'installation') await onInstallation(tx, p);
-  else if (event === 'installation_repositories') await onInstallationRepositories(tx, p);
+  if (event === 'installation') await onInstallation(tx, p, receivedAt);
+  else if (event === 'installation_repositories') await onInstallationRepositories(tx, p, receivedAt);
   else if (event === 'workflow_run') await onWorkflowRun(tx, p);
   else if (event === 'workflow_job') await onWorkflowJob(tx, p);
 }
 
-async function onInstallation(tx: Tx, p: Fields): Promise<void> {
+async function onInstallation(tx: Tx, p: Fields, at: Date): Promise<void> {
   const info = installation(p.installation, 'installation');
   const orgId = await upsertOrg(tx, info.account);
   if (p.action === 'deleted') {
-    const now = new Date();
-    const id = await syncInstallation(tx, orgId, info, now);
-    await tx.repository.updateMany({ where: { installationId: id, removedAt: null }, data: { removedAt: now } });
+    const id = await syncInstallation(tx, orgId, info, at, at);
+    await setRemoved(tx, { installationId: id, removedAt: null }, at, at);
     return;
   }
   // created, suspend, unsuspend and new_permissions_accepted all carry the installation as it now is.
-  const id = await syncInstallation(tx, orgId, info, null);
-  for (const repo of repositories(p.repositories, 'repositories')) await upsertRepository(tx, orgId, id, repo, true);
+  const id = await syncInstallation(tx, orgId, info, null, at);
+  for (const repo of repositories(p.repositories, 'repositories')) await seen(tx, orgId, id, repo, at);
 }
 
-async function onInstallationRepositories(tx: Tx, p: Fields): Promise<void> {
+async function onInstallationRepositories(tx: Tx, p: Fields, at: Date): Promise<void> {
   const info = installation(p.installation, 'installation');
   const orgId = await upsertOrg(tx, info.account);
-  const id = await syncInstallation(tx, orgId, info, null);
-  for (const repo of repositories(p.repositories_added, 'repositories_added')) await upsertRepository(tx, orgId, id, repo, true);
+  const id = await syncInstallation(tx, orgId, info, null, at);
+  for (const repo of repositories(p.repositories_added, 'repositories_added')) await seen(tx, orgId, id, repo, at);
+  // GitHub lists none here when the installation goes from all repositories to selected ones. The server keeps those
+  // until it can ask GitHub which the App can still see.
   const removed = repositories(p.repositories_removed, 'repositories_removed').map((repo) => repo.id);
-  if (removed.length) await tx.repository.updateMany({ where: { orgId, githubRepoId: { in: removed }, removedAt: null }, data: { removedAt: new Date() } });
+  if (removed.length) await setRemoved(tx, { orgId, githubRepoId: { in: removed }, removedAt: null }, at, at);
+}
+
+/** A repository an installation webhook says the App can see. */
+async function seen(tx: Tx, orgId: string, installationId: string, repo: RepositoryInfo, at: Date): Promise<void> {
+  const id = await upsertRepository(tx, orgId, installationId, repo);
+  await setRemoved(tx, { id }, null, at);
 }
 
 /** The account, installation and repository a workflow webhook belongs to. */
@@ -56,7 +65,7 @@ async function tenantOf(tx: Tx, p: Fields): Promise<{ orgId: string; repositoryI
   if (!repo.owner) throw new PayloadError('repository.owner should be an object');
   const orgId = await upsertOrg(tx, repo.owner);
   const installationRow = await knownInstallation(tx, orgId, installationId(p));
-  const repositoryId = await upsertRepository(tx, orgId, installationRow, repo, false);
+  const repositoryId = await upsertRepository(tx, orgId, installationRow, repo);
   return { orgId, repositoryId, publicRepo: !repo.private };
 }
 

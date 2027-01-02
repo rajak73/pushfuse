@@ -59,7 +59,7 @@ The worker then applies each delivery in one transaction with everything it chan
 | `workflow_run` | The run attempt. A delivery older than the stored one changes nothing, as GitHub does not promise the order |
 | `workflow_job` | The job, and once it completes, what it cost in the cost ledger, measured the way GitHub bills it and at the price list in `@pushfuse/core`, once per job |
 
-Other events are marked done and change nothing. A delivery that fails is tried again after 30 seconds, then twice as long each time up to an hour; after 8 attempts, or at once when the payload lacks a field the server needs, it is left as `failed` with the reason in `webhook_delivery.error`. To try one again:
+Other events are marked done and change nothing. An installation webhook that reached the server before the one whose state it holds, as one that failed and is tried again after the next went through, changes nothing. A delivery that fails is tried again after 30 seconds, then twice as long each time up to an hour; after 8 attempts, or at once when the payload lacks a field the server needs, it is left as `failed` with the reason in `webhook_delivery.error`. To try one again:
 
 ```sql
 UPDATE webhook_delivery SET status = 'pending', attempts = 0, next_attempt_at = now() WHERE delivery_id = '<X-GitHub-Delivery>';
@@ -92,15 +92,15 @@ Authorization: Bearer <the job's GitHub Actions OIDC token>
 Idempotency-Key: gha-<run id>-<run attempt>
 Content-Type: application/json
 
-{"estimateUsdMicros": 240000}
+{}
 ```
 
-The token says which repository, branch, commit, event, actor and workflow the run is; the body can only add an estimate. The server checks the token's signature against GitHub's published keys, its issuer, its expiry and its audience, and takes the account from `repository_owner_id`. The App has to be installed on the repository and not suspended.
+The token says which repository, branch, commit, event, actor and workflow the run is; the body can only add an estimate, as `{"estimateUsdMicros": 240000}`. The action sends none yet. The server checks the token's signature against GitHub's published keys, its issuer, its expiry and its audience, and takes the account from `repository_owner_id`. The App has to be installed on the repository and not suspended.
 
 In one transaction the server then:
 
-1. Holds the larger of the caller's estimate and the average measured cost of the last 20 finished runs of the same workflow, so a low estimate cannot get a run past a budget.
-2. Counts the run's push, `<repository>:<branch>:<commit>`, once in each window, so the workflows one push starts, and their re-runs, are one push.
+1. Holds the larger of the caller's estimate and the average measured cost of the last 20 runs of the same workflow that ran to the end, so a low estimate cannot get a run past a budget. Runs that were cancelled or skipped, or that a budget stopped, are left out; when the workflow has no such run yet, the repository's other workflows stand in for it.
+2. Counts the run's push, `<repository>:<branch>:<commit>`, once in each window, so the workflows one push starts, and their re-runs, are one push. For a pull request the branch and commit are its head's, from the run's `workflow_run` webhook, because its token names another commit: the merge commit GitHub makes for a `pull_request` run, and the default branch's latest commit for a `pull_request_target` run. Until that webhook is in, such a run counts as a push of its own. A pull request from a fork counts on `<fork>:<branch>`, and no pull request counts as the default branch, whatever its head branch is called.
 3. Adds both to every budget that applies, in a fixed order. A blocking budget is changed only by a conditional `UPDATE` that fails when the run would pass it; then nothing of the run is kept and the answer is `block`. A warning budget takes the run and the answer says so.
 
 The answer names the budget that decided, as `budget:<id>`, explains itself in a sentence, and holds a reservation until the run finishes:
@@ -115,7 +115,7 @@ The answer names the budget that decided, as `budget:<id>`, explains itself in a
 }
 ```
 
-A run attempt gets one answer. Asking again, from another job of the run or with another key, returns the first answer with `Idempotent-Replayed: true` and holds nothing more. A key that another run used is refused with 422.
+A run attempt gets one answer. Asking again, from another job of the run or with another key, returns the first answer with `Idempotent-Replayed: true` and holds nothing more. A key that another run used is refused with 422, and so is a key of the action's form, `gha-<run id>-<run attempt>`, that names another run, so that no run can take the key of one that has yet to ask.
 
 | Status | When |
 |---|---|
@@ -123,14 +123,15 @@ A run attempt gets one answer. Asking again, from another job of the run or with
 | 400 | No `Idempotency-Key`, or a body that does not fit version 1 of the contract |
 | 401 | No token, or one that is forged, expired, or made for another audience |
 | 403 | The App is not installed on the repository, was uninstalled, or is suspended |
-| 422 | The `Idempotency-Key` belongs to another run |
+| 422 | The `Idempotency-Key` belongs to another run, or names one |
 | 503 | GitHub's signing keys could not be fetched; `Retry-After` says when to try again |
 
 ### What happens to a reservation
 
 - **Committed at what the run cost.** When the `workflow_run` webhook says the run completed, the measured cost of its jobs replaces the estimate in every window it holds. A job whose webhook arrives later adds its cost.
 - **Committed at the estimate.** A run that has not finished 6 hours after its decision counts as finished at what it holds, so a lost webhook cannot hold a budget forever. If the run's webhook comes later, the measured cost still takes its place.
-- **Released.** `POST /v1/reservations/{id}/release`, with a token of the same run, gives back its dollars and its push, unless another run of the same push still counts it. A finished run cannot be released: what it cost stays counted.
+- **Released.** `POST /v1/reservations/{id}/release`, with a token of the same run, gives back its dollars and its push, unless another run of the same push still counts it. What its jobs cost still counts once the run finishes, so a run that goes on after all is not free. A finished run cannot be released: what it cost stays counted.
+- **Entered when it finishes.** A run attempt that held nothing counts at what its jobs cost, in every budget that applies to it, in the windows it started in: one that re-ran only its failed jobs, which leaves out the job that asks; a workflow without the action; and a run a budget stopped. It counts no push, as only a run that asks does.
 
 ### Concurrency and tenants
 
@@ -141,7 +142,9 @@ A decision counts only in the budgets of the account and repository the token na
 ### Limits of this version
 
 - Only tokens from github.com are taken. GitHub Enterprise Server and GitHub Enterprise Cloud with data residency sign with other issuers, which the server does not trust yet.
-- The server decides only for runs that ask it. A workflow that leaves the action out, or a branch that changes the workflow, is not stopped by a budget.
+- The server decides only for runs that ask it. A workflow that leaves the action out, or a branch that changes the workflow, is not stopped by a budget, though what it costs counts in the budgets.
+- The hold is only as good as the history. A workflow with no finished run yet holds what the repository's other workflows cost, and a repository with no finished run holds nothing, so the first runs of a new repository can pass a dollar budget together.
+- When an installation goes from all repositories to selected ones, GitHub does not say which were left out, so the server goes on answering for them until the App can list its repositories, with the App enforcement of a later phase.
 - An answer shows each budget that applied, with its usage, to the run that asked. An org budget's usage is therefore visible to the workflows of every repository the App is installed on.
 - The server has no rate limit of its own. Put it behind a proxy that has one.
 

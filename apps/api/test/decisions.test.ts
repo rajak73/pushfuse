@@ -5,7 +5,7 @@ import { generateKeyPair } from 'jose';
 import { githubActionsTokens } from '../src/auth/oidc.ts';
 import { HOLD_MS } from '../src/budgets/decide.ts';
 import { expireReservations } from '../src/budgets/settle.ts';
-import { drain } from '../src/webhooks/worker.ts';
+import { drain, workOnce } from '../src/webhooks/worker.ts';
 import { NOW, ask, budget, decision, setup } from './asking.ts';
 import { SITE, deliver, installationEvent, installationRepositoriesEvent, workflowJobEvent, workflowRunEvent } from './github.ts';
 import { testApp } from './helpers.ts';
@@ -100,6 +100,7 @@ test('a run that no budget covers is allowed, holds nothing, and the answer is k
     workflow: '.github/workflows/ci.yml',
     runId: '7001',
     runAttempt: 1,
+    push: '9001:main:0123456789abcdef0123456789abcdef01234567',
   });
   assert.equal(await db.reservation.count(), 0);
 });
@@ -139,14 +140,23 @@ test('a run attempt gets one answer and holds once, however often and however it
   const burst = await Promise.all(Array.from({ length: 10 }, () => ask(app, { runId: 7002 }, { estimate: 100_000 })));
   assert.equal(new Set(burst.map((res) => res.json().id)).size, 1);
 
-  const reused = await ask(app, { runId: 7003 }, { key: 'gha-7001-1' });
+  // A key of another form is the caller's to choose, and one that another run used is refused.
+  assert.equal((await ask(app, { runId: 7003 }, { key: 'deploy', estimate: 100_000 })).statusCode, 200);
+  const reused = await ask(app, { runId: 7004 }, { key: 'deploy' });
   assert.equal(reused.statusCode, 422);
   assert.match(reused.json().detail, /used by another run/);
+  // A key in the action's form names its run attempt, so no run can take the key of one that has yet to ask.
+  for (const key of ['gha-7005-1', 'gha-7004-2']) {
+    const taken = await ask(app, { runId: 7004 }, { key });
+    assert.equal(taken.statusCode, 422);
+    assert.equal(taken.json().detail, `This Idempotency-Key names run ${key.split('-')[1]}, attempt ${key.split('-')[2]}, and this run is 7004, attempt 1.`);
+  }
+  assert.equal((await ask(app, { runId: 7005 }, { estimate: 100_000 })).statusCode, 200);
 
-  assert.equal(await db.reservation.count(), 2);
+  assert.equal(await db.reservation.count(), 4);
   const window = await db.budgetWindow.findFirstOrThrow();
-  assert.equal(window.usedUsdMicros, 200_000n);
-  assert.equal(window.pushes, 1, 'both runs are for the same push');
+  assert.equal(window.usedUsdMicros, 400_000n);
+  assert.equal(window.pushes, 1, 'the runs are for the same push');
 });
 
 test('a run that would pass a blocking budget is stopped, and holds nothing', async (t) => {
@@ -188,6 +198,37 @@ test('pushes count once for every workflow and re-run they start', async (t) => 
   assert.equal((await db.budgetWindow.findFirstOrThrow()).pushes, 2);
 });
 
+test('a push counts once across its push and pull request runs, though their tokens name other commits', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { period: 'hour', limitPushes: 2 });
+  const verdict = async (run: RunClaims) => (await decision(app, run)).verdict;
+  const head = 'a'.repeat(40);
+  // What GitHub's tokens say: a pull_request run is for the merge commit GitHub makes, a pull_request_target run for
+  // the latest commit of the default branch. Their workflow_run webhooks name the head commit that was pushed.
+  const merge = 'b'.repeat(40);
+  const main = 'c'.repeat(40);
+  for (const [id, event] of [
+    [102, 'pull_request'],
+    [103, 'pull_request_target'],
+  ] as const) {
+    const run = workflowRunEvent({ id, event, branch: 'feature', headSha: head, status: 'in_progress', conclusion: null });
+    assert.equal((await deliver(app, 'workflow_run', run)).statusCode, 202);
+  }
+  await drain(db);
+
+  assert.equal(await verdict({ runId: 101, branch: 'feature', sha: head }), 'allow');
+  assert.equal(await verdict({ runId: 102, event: 'pull_request', headRef: 'feature', sha: merge }), 'allow');
+  assert.equal(await verdict({ runId: 103, event: 'pull_request_target', headRef: 'feature', sha: main }), 'allow');
+  assert.equal((await db.budgetWindow.findFirstOrThrow()).pushes, 1);
+
+  // Until its webhook is in, a pull request run counts as a push of its own: too often, never not at all. Two
+  // pull_request_target runs share the default branch's commit, so they are told apart by their run.
+  assert.equal(await verdict({ runId: 104, event: 'pull_request_target', headRef: 'feature', sha: main }), 'allow');
+  assert.equal(await verdict({ runId: 105, event: 'pull_request_target', headRef: 'feature', sha: main }), 'block');
+  assert.equal(await verdict({ runId: 104, attempt: 2, event: 'pull_request_target', headRef: 'feature', sha: main }), 'allow');
+  assert.equal((await db.budgetWindow.findFirstOrThrow()).pushes, 2);
+});
+
 test('a budget that only warns lets the run go on and says so', async (t) => {
   const { app, db } = await setup(t);
   const org = await budget(db, { scope: 'org', repository: undefined, onExceed: 'warn', limitUsd: 0.5 });
@@ -217,6 +258,32 @@ test('the server holds what recent runs of the workflow cost when the estimate i
   assert.equal((await decision(app, { runId: 23, workflow: 'release.yml' })).reservation?.usdMicros, 408_000);
 });
 
+test('the hold leaves out runs that did not run to the end, and a new workflow holds what the others cost', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { limitUsd: 10 });
+  await budget(db, { scope: 'branch', limitPushes: 1 });
+  const finished = async (id: number, conclusion: string, jobs: { labels: string[] }[], branch = 'main') => {
+    for (const [i, { labels }] of jobs.entries()) {
+      assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id: id * 10 + i, runId: id, labels, conclusion, branch }))).statusCode, 202);
+    }
+    assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id, conclusion, branch }))).statusCode, 202);
+  };
+  // Two runs of ci.yml that ran to the end, one of them failing, each with one 4-minute Linux job: $0.024 apiece.
+  await finished(11, 'success', [{ labels: ['ubuntu-latest'] }]);
+  await finished(12, 'failure', [{ labels: ['ubuntu-latest'] }]);
+  // Runs that stopped early: one cancelled after a macOS job, one skipped before any job ran, and one a budget
+  // stopped, whose second push of feature the branch budget refused.
+  await finished(13, 'cancelled', [{ labels: ['macos-latest-xlarge'] }]);
+  await finished(14, 'skipped', []);
+  assert.equal((await decision(app, { runId: 30, branch: 'feature', sha: 'a'.repeat(40) })).verdict, 'allow');
+  assert.equal((await decision(app, { runId: 15, branch: 'feature', sha: 'b'.repeat(40) })).verdict, 'block');
+  await finished(15, 'failure', [{ labels: ['macos-latest-xlarge'] }], 'feature');
+  await drain(db);
+
+  assert.equal((await decision(app, { runId: 40 })).reservation?.usdMicros, 24_000);
+  assert.equal((await decision(app, { runId: 41, workflow: 'lint.yml' })).reservation?.usdMicros, 24_000, 'a workflow with no run yet');
+});
+
 test('a branch budget counts each branch on its own, and not the default branch', async (t) => {
   const { app, db } = await setup(t);
   const perBranch = await budget(db, { scope: 'branch', limitPushes: 1 });
@@ -232,12 +299,22 @@ test('a branch budget counts each branch on its own, and not the default branch'
     assert.equal(main.verdict, 'allow');
     assert.deepEqual(main.budgets, []);
   }
+  // One from a fork counts on the fork's branch, even one called main, which is not the default branch here.
+  const fork = workflowRunEvent({ id: 8, event: 'pull_request_target', branch: 'main', headSha: 'e'.repeat(40), headRepository: 'alice/app', status: 'in_progress', conclusion: null });
+  assert.equal((await deliver(app, 'workflow_run', fork)).statusCode, 202);
+  await drain(db);
+  const forked = await decision(app, { runId: 8, event: 'pull_request_target', headRef: 'main', sha: 'f'.repeat(40) });
+  assert.equal(forked.verdict, 'allow');
+  assert.equal(forked.budgets.length, 1);
+  assert.equal(await verdict({ runId: 9, event: 'pull_request', headRef: 'main', sha: '9'.repeat(40) }), 'allow');
   const windows = await db.budgetWindow.findMany({ where: { budgetId: perBranch.id }, orderBy: { branch: 'asc' } });
   assert.deepEqual(
     windows.map((w) => [w.branch, w.pushes]),
     [
+      ['alice/app:main', 1],
       ['feature-a', 1],
       ['feature-b', 1],
+      ['main', 1],
     ],
   );
 });
@@ -335,6 +412,67 @@ test('when a run finishes, what its jobs cost takes the place of its estimate', 
   assert.equal(await used(), 64_000n);
 });
 
+test('a released run still counts what its jobs cost, but not its push', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { limitUsd: 1, limitPushes: 5 });
+  const window = () => db.budgetWindow.findFirstOrThrow({ select: { usedUsdMicros: true, pushes: true } });
+  const answer = await decision(app, {}, { estimate: 300_000 });
+  const token = await runToken();
+  const res = await app.inject({ method: 'POST', url: releasePath(answer.reservation!.id), headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(await window(), { usedUsdMicros: 0n, pushes: 0 });
+
+  // Its jobs ran all the same.
+  await deliver(app, 'workflow_job', workflowJobEvent({ id: 1 }));
+  await deliver(app, 'workflow_run', workflowRunEvent({ id: 7001 }));
+  await drain(db);
+  assert.deepEqual(await window(), { usedUsdMicros: 24_000n, pushes: 0 });
+  await deliver(app, 'workflow_job', workflowJobEvent({ id: 2, labels: ['windows-latest'] }));
+  await drain(db);
+  assert.deepEqual(await window(), { usedUsdMicros: 64_000n, pushes: 0 });
+  assert.equal((await db.reservation.findUniqueOrThrow({ where: { id: answer.reservation!.id } })).status, 'released');
+  const again = await app.inject({ method: 'POST', url: releasePath(answer.reservation!.id), headers: { authorization: `Bearer ${token}` } });
+  assert.equal(again.statusCode, 200);
+  assert.deepEqual(await window(), { usedUsdMicros: 64_000n, pushes: 0 });
+});
+
+test('a run attempt that held nothing still counts what its jobs cost, in the windows it started in', async (t) => {
+  const { app, db } = await setup(t);
+  const daily = await budget(db, { limitUsd: 1, limitPushes: 5 });
+  const perBranch = await budget(db, { scope: 'branch', limitUsd: 1 });
+  const used = async (budgetId: string) => (await db.budgetWindow.findMany({ where: { budgetId }, select: { branch: true, usedUsdMicros: true, pushes: true } }));
+  const receive = async (...events: [string, object][]) => {
+    for (const [event, payload] of events) assert.equal((await deliver(app, event, payload)).statusCode, 202);
+    await drain(db);
+  };
+
+  // The first attempt asks, and its job fails.
+  await decision(app, { runId: 7001, branch: 'feature' }, { estimate: 100_000 });
+  await receive(['workflow_job', workflowJobEvent({ id: 1, branch: 'feature', conclusion: 'failure' })], ['workflow_run', workflowRunEvent({ id: 7001, branch: 'feature', conclusion: 'failure' })]);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 24_000n, pushes: 1 }]);
+
+  // "Re-run failed jobs" runs the failed job again, but not the job that asks, which passed.
+  const rerun = [
+    ['workflow_job', workflowJobEvent({ id: 2, attempt: 2, branch: 'feature' })],
+    ['workflow_run', workflowRunEvent({ id: 7001, attempt: 2, branch: 'feature', updatedAt: '2027-01-02T10:15:00Z' })],
+  ] as [string, object][];
+  await receive(...rerun);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 48_000n, pushes: 1 }]);
+  assert.deepEqual(await used(perBranch.id), [{ branch: 'feature', usedUsdMicros: 48_000n, pushes: 1 }]);
+  // The same webhooks again change nothing, and a job whose webhook comes after its run's adds its cost.
+  await receive(...rerun);
+  await receive(['workflow_job', workflowJobEvent({ id: 3, attempt: 2, branch: 'feature', labels: ['windows-latest'] })]);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 88_000n, pushes: 1 }]);
+
+  // A workflow that leaves the action out counts too, on the default branch in no branch budget.
+  await receive(['workflow_job', workflowJobEvent({ id: 4, runId: 7002 })], ['workflow_run', workflowRunEvent({ id: 7002 })]);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 112_000n, pushes: 1 }]);
+  assert.deepEqual(await used(perBranch.id), [{ branch: 'feature', usedUsdMicros: 88_000n, pushes: 1 }]);
+  // A job that finishes while its run goes on waits for the run: it may still ask.
+  await receive(['workflow_job', workflowJobEvent({ id: 5, runId: 7003 })]);
+  assert.equal(await db.reservation.count({ where: { githubRunId: 7003n } }), 0);
+});
+
 test('a run not heard of again counts at its estimate, until its measured cost comes in', async (t) => {
   const { app, db } = await setup(t);
   await budget(db, { limitUsd: 1 });
@@ -350,6 +488,21 @@ test('a run not heard of again counts at its estimate, until its measured cost c
   assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id: 7001 }))).statusCode, 202);
   await drain(db);
   assert.equal((await db.budgetWindow.findFirstOrThrow()).usedUsdMicros, 24_000n);
+});
+
+test('a backlog of webhooks does not keep reservations from expiring', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { limitUsd: 1 });
+  const answer = await decision(app, {}, { estimate: 100_000 });
+  for (const id of [1, 2, 3]) assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id, runId: 9000 + id, status: 'in_progress' }))).statusCode, 202);
+
+  const later = new Date(NOW.getTime() + HOLD_MS);
+  const pending = () => db.webhookDelivery.count({ where: { status: 'pending' } });
+  assert.equal(await workOnce(db, app.log, undefined, later, 2), true, 'a full batch, so more are waiting');
+  assert.equal(await pending(), 1);
+  assert.equal((await db.reservation.findUniqueOrThrow({ where: { id: answer.reservation!.id } })).status, 'committed');
+  assert.equal(await workOnce(db, app.log, undefined, later, 2), false);
+  assert.equal(await pending(), 0);
 });
 
 test('the default branch is found from the repository, and a repository the server knows too little of counts its branches', async (t) => {

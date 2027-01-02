@@ -53,7 +53,7 @@ To look at a repository without cloning it, name it: `npx github:rajak73/pushfus
 | `disarm` | Removes the hook again |
 | `status` | What this clone has pushed in the last 24 hours |
 | `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
-| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing. `--csv` gives a line per job |
+| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by who started it, by agent, and what ran for nothing. `--csv` gives a line per job |
 | `reconcile` | The run history next to GitHub's billing report, day by day, so you can see how far the two are apart |
 | `stop` | Lists everything that is queued or running, and cancels it with `--yes`, for when it is already going wrong |
 
@@ -258,7 +258,7 @@ Estimated and measured dollars are list prices before the minutes your plan incl
 pushfuse report --csv > jobs.csv
 ```
 
-This prints a line for each job that GitHub billed, for the same `--days` and `--repo` as the report, and its `minutes` and `usd` columns add up to the report's totals. The columns are `started_at`, `repository`, `workflow`, `workflow_path`, `run_id`, `run_attempt`, `event`, `branch`, `head_repository`, `actor`, `job`, `runner`, `minutes`, `usd`, `outdated_minutes` and `outdated_usd` (what ran after a newer push had replaced the run), `source` and `prices`.
+This prints a line for each job that GitHub billed, for the same `--days` and `--repo` as the report, and its `minutes` and `usd` columns add up to the report's totals. The columns are `started_at`, `repository`, `workflow`, `workflow_path`, `run_id`, `run_attempt`, `event`, `branch`, `head_repository`, `actor`, `job`, `runner`, `minutes`, `usd`, `outdated_minutes` and `outdated_usd` (what ran after a newer push had replaced the run), `source`, `prices`, and last `agent`, `agent_confidence` and `agent_evidence`: which agent the run is for, how sure that is, and what shows it, as in `copilot, confirmed: the run was started by Copilot.` The agent comes from the accounts that started the run and this attempt, the branch, and the address and trailers of the run's commit, as [docs/agents.md](docs/agents.md) explains.
 
 A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front, so that a spreadsheet shows it as text and never runs it as a formula. As in the report, the dollars of a public repository show what a private one would pay.
 

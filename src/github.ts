@@ -15,6 +15,10 @@ export interface Run {
   updated_at: string;
   html_url: string;
   actor: { login: string } | null;
+  /** Who started this attempt: the actor, or whoever started the run again. */
+  triggering_actor?: { login: string } | null;
+  /** The commit the run is for. Only its author's address and its message are read, never a name. */
+  head_commit?: { message: string; author: { email: string } | null } | null;
   head_repository: { full_name: string } | null;
   /** 1 for the first attempt, higher for each re-run. */
   run_attempt?: number;

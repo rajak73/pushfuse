@@ -9311,6 +9311,12 @@ async function fetchHistory(gh, since, maxRuns = 1e3) {
   const runs = (await gh.runsSince(since)).runs.slice(0, maxRuns);
   return mapLimit(runs, 10, async (run) => ({ run, jobs: await gh.jobs(run.id) }));
 }
+var runAttribution = (run) => attributeFacts({
+  actor: run.actor?.login,
+  triggeringActor: run.triggering_actor?.login,
+  branch: run.head_branch,
+  commits: run.head_commit ? [{ authorEmail: run.head_commit.author?.email, message: run.head_commit.message }] : []
+});
 var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ?? ""}`;
 function replacements(history2) {
   const replacedAt = /* @__PURE__ */ new Map();
@@ -9354,11 +9360,17 @@ function buildReport(history2, publicRepo, now) {
     const line = map.get(name2) ?? { name: name2, runs: 0, minutes: 0, usd: 0 };
     map.set(name2, { name: name2, runs: line.runs + 1, minutes: line.minutes + b.minutes, usd: line.usd + b.usd });
   };
+  const agents = /* @__PURE__ */ new Map();
   for (const { run } of history2) {
     const bill = perRun.get(run.id) ?? { minutes: 0, usd: 0 };
     add(groups.branches, run.head_branch ?? "(none)", bill);
     add(groups.workflows, run.name || run.path, bill);
     add(groups.actors, run.actor?.login ?? "(unknown)", bill);
+    const a = runAttribution(run);
+    const key = `${label(a)}\0${a.evidence.length > 0}`;
+    const line = agents.get(key) ?? { name: label(a), agent: a.agent, confidence: a.confidence, evidence: [], runs: 0, minutes: 0, usd: 0 };
+    const evidence = [.../* @__PURE__ */ new Set([...line.evidence, ...a.evidence.map((e) => e.kind)])];
+    agents.set(key, { ...line, evidence, runs: line.runs + 1, minutes: line.minutes + bill.minutes, usd: line.usd + bill.usd });
   }
   const sorted = (m) => [...m.values()].sort((a, b) => b.usd - a.usd || b.minutes - a.minutes);
   return {
@@ -9367,7 +9379,8 @@ function buildReport(history2, publicRepo, now) {
     outdated,
     branches: sorted(groups.branches),
     workflows: sorted(groups.workflows),
-    actors: sorted(groups.actors)
+    actors: sorted(groups.actors),
+    agents: sorted(agents)
   };
 }
 var CSV_COLUMNS = [
@@ -9388,7 +9401,10 @@ var CSV_COLUMNS = [
   "outdated_minutes",
   "outdated_usd",
   "source",
-  "prices"
+  "prices",
+  "agent",
+  "agent_confidence",
+  "agent_evidence"
 ];
 function text(value) {
   const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
@@ -9397,26 +9413,34 @@ function text(value) {
 var amount = (n) => String(Number(n.toFixed(6)));
 function reportCsv(costs, repository) {
   const { source, prices = "" } = basis("measured");
-  const rows = costs.filter((c) => c.bill.minutes > 0).map(({ run, job, bill, outdated }) => [
-    text(job.started_at ?? ""),
-    text(repository),
-    text(run.name || run.path),
-    text(run.path),
-    String(run.id),
-    String(run.run_attempt ?? 1),
-    text(run.event),
-    text(run.head_branch ?? ""),
-    text(run.head_repository?.full_name ?? ""),
-    text(run.actor?.login ?? ""),
-    text(job.name),
-    text(job.labels.join(", ")),
-    String(bill.minutes),
-    amount(bill.usd),
-    String(outdated.minutes),
-    amount(outdated.usd),
-    source,
-    prices
-  ].join(","));
+  const attributions = /* @__PURE__ */ new Map();
+  const rows = costs.filter((c) => c.bill.minutes > 0).map(({ run, job, bill, outdated }) => {
+    const agent = attributions.get(run.id) ?? runAttribution(run);
+    attributions.set(run.id, agent);
+    return [
+      text(job.started_at ?? ""),
+      text(repository),
+      text(run.name || run.path),
+      text(run.path),
+      String(run.id),
+      String(run.run_attempt ?? 1),
+      text(run.event),
+      text(run.head_branch ?? ""),
+      text(run.head_repository?.full_name ?? ""),
+      text(run.actor?.login ?? ""),
+      text(job.name),
+      text(job.labels.join(", ")),
+      String(bill.minutes),
+      amount(bill.usd),
+      String(outdated.minutes),
+      amount(outdated.usd),
+      source,
+      prices,
+      text(agent.agent ?? UNKNOWN),
+      agent.confidence,
+      text(describe(agent))
+    ].join(",");
+  });
   return `${[CSV_COLUMNS.join(","), ...rows].join("\n")}
 `;
 }
@@ -9909,6 +9933,10 @@ ${bold(title)}`);
   section("By branch", r.branches);
   section("By workflow", r.workflows);
   section("By who started it", r.actors);
+  print(`
+${bold("By agent")}`);
+  print(table(r.agents.slice(0, 5).map((l) => [l.name, count(l.runs, "run"), `${l.minutes} min`, usd(l.usd), l.evidence.length ? `from ${l.evidence.join(", ")}` : "nothing points to an agent"])));
+  print(dim(`"${SELF} report --csv" says what shows the agent of each run.`));
   if (history2.length >= 1e3) print(yellow("\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days."));
   print(dim(`
 ${sourceNote("measured")}`));

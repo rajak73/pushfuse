@@ -7384,9 +7384,9 @@ var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 var HOSTED_DEFAULT_TIMEOUT = 360;
 var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
-  const label = labels.join(", ") || "unknown";
+  const label2 = labels.join(", ") || "unknown";
   const all = labels.map((l2) => l2.toLowerCase());
-  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
+  const base = { label: label2, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
   if (all.some((x) => x.includes("gpu"))) {
@@ -7768,6 +7768,28 @@ function passedLimit(u, limits) {
   return void 0;
 }
 
+// packages/core/src/attribution.ts
+var KNOWN_AGENTS = [
+  // Copilot's commits and trailers carry its login in a no-reply address, whatever name they give.
+  { id: "copilot", logins: ["Copilot"], emails: [], branchPrefixes: ["copilot/"], env: [] },
+  { id: "claude", logins: ["claude[bot]"], emails: ["noreply@anthropic.com"], branchPrefixes: ["claude/"], env: ["CLAUDECODE"] },
+  { id: "codex", logins: ["chatgpt-codex-connector[bot]"], emails: ["noreply@openai.com"], branchPrefixes: ["codex/"], env: ["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"] },
+  { id: "cursor", logins: ["cursor[bot]"], emails: ["cursoragent@cursor.com"], branchPrefixes: ["cursor/"], env: ["CURSOR_AGENT"] },
+  { id: "devin", logins: ["devin-ai-integration[bot]"], emails: [], branchPrefixes: ["devin/"], env: [] },
+  { id: "jules", logins: ["google-labs-jules[bot]"], emails: [], branchPrefixes: [], env: [] },
+  { id: "opencode", logins: ["opencode-agent[bot]"], emails: ["noreply@opencode.ai", "opencode@opencode.ai"], branchPrefixes: ["opencode/"], env: ["OPENCODE"] },
+  { id: "gemini", logins: ["gemini-code-assist[bot]"], emails: ["gemini-code-assist@google.com"], branchPrefixes: [], env: ["GEMINI_CLI"] },
+  { id: "amp", logins: [], emails: ["amp@ampcode.com"], branchPrefixes: [], env: [] },
+  { id: "aider", logins: [], emails: ["aider@aider.chat"], branchPrefixes: [], env: [] }
+];
+var AGENT_VARIABLE = "PUSHFUSE_AGENT";
+var lower = (s) => s.toLowerCase();
+var BY_LOGIN = new Map(KNOWN_AGENTS.flatMap((a) => a.logins.map((l) => [lower(l), a.id])));
+var BY_EMAIL = new Map(KNOWN_AGENTS.flatMap((a) => a.emails.map((e) => [lower(e), a.id])));
+var BY_VARIABLE = new Map(KNOWN_AGENTS.flatMap((a) => a.env.map((v) => [v, a.id])));
+var KNOWN_IDS = new Set(KNOWN_AGENTS.map((a) => a.id));
+var VARIABLES = [...BY_VARIABLE.keys(), AGENT_VARIABLE];
+
 // src/report.ts
 var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ?? ""}`;
 
@@ -7874,9 +7896,9 @@ var hoursAgo = (ms) => {
   const hours = Math.floor(ms / HOUR2);
   return hours < 1 ? "less than an hour ago" : hours === 1 ? "an hour ago" : `${hours} hours ago`;
 };
-async function checkOverride(gh, pr, label, now = Date.now()) {
-  const name = `the "${label}" label`;
-  const wanted = label.toLowerCase();
+async function checkOverride(gh, pr, label2, now = Date.now()) {
+  const name = `the "${label2}" label`;
+  const wanted = label2.toLowerCase();
   const no = (why) => ({ granted: false, note: why });
   const unreadable = (what, e) => no(`Could not check ${what}, so ${name} does not count: ${e.message}`);
   let labels;
@@ -7900,7 +7922,7 @@ async function checkOverride(gh, pr, label, now = Date.now()) {
   const who = last.actor;
   if (!who || who.type !== "User" || last.performed_via_github_app) {
     const by = who ? `@${who.login}` : "an unknown account";
-    return no(`The "${label}" label was added by ${by} through a bot or an app, so it does not count. A person with write access has to add it.`);
+    return no(`The "${label2}" label was added by ${by} through a bot or an app, so it does not count. A person with write access has to add it.`);
   }
   const age = now - Date.parse(last.created_at);
   if (Number.isNaN(age)) return no(`GitHub does not say when ${name} was added, so it does not count.`);
@@ -8207,14 +8229,14 @@ function title({ verdict, code }) {
   if (verdict === "block") return "Stopped: pushfuse could not check";
   return verdict === "warn" ? "Fuse not fully checked" : "Fuse holds";
 }
-function annotation({ verdict, code, message }, label) {
+function annotation({ verdict, code, message }, label2) {
   const text2 = escape(message);
   if (code === "settings") return `::error title=pushfuse settings::${text2}`;
   if (code === "over-limit") return `::error title=Fuse blown::${text2}`;
   if (verdict === "block") return `::error title=pushfuse could not check::${text2}`;
   if (code === "budget-warning") return `::warning title=pushfuse budget::${text2}`;
   if (verdict === "warn") return `::warning title=pushfuse could not check::${text2}`;
-  if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
+  if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label2}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
   return "Fuse holds.";
 }
 function serverPart(server, decision) {
@@ -8227,7 +8249,7 @@ function serverPart(server, decision) {
   if (budgets.length) parts.push(serverTable(budgets));
   return parts;
 }
-function report(decision, result, publicRepo, notes, label, server) {
+function report(decision, result, publicRepo, notes, label2, server) {
   const { verdict, code, message } = decision;
   const parts = [`### ${title(decision)}`];
   if (code !== "within-limits") parts.push(message);
@@ -8245,7 +8267,7 @@ partial=${partial}
 decision=${verdict}
 reason=${code}
 `);
-  console.log(annotation(decision, label));
+  console.log(annotation(decision, label2));
   if (verdict === "block" || verdict === "require-approval") process.exitCode = 1;
 }
 function failureGap(error) {
@@ -8258,7 +8280,7 @@ async function main() {
   const wanted = readInputs();
   const serverUrl = readServerUrl();
   let policy = stricter(wanted.failurePolicy, DEFAULT_FAILURE_POLICY);
-  let label = wanted.overrideLabel === "" ? "" : DEFAULT_LABEL;
+  let label2 = wanted.overrideLabel === "" ? "" : DEFAULT_LABEL;
   let publicRepo = false;
   let tokenless = false;
   let result;
@@ -8281,7 +8303,7 @@ async function main() {
       notes.push(note);
     }
     policy = settings.failurePolicy;
-    label = settings.overrideLabel;
+    label2 = settings.overrideLabel;
     result = await gate(gh, {
       branch: pr?.head.ref ?? env.GITHUB_REF_NAME,
       // The fork of a pull request can be gone. Its runs then have no repository either, so match those.
@@ -8297,7 +8319,7 @@ async function main() {
     if (result.guessed.length) {
       notes.push(`Priced as a guess: ${result.guessed.join(", ")}. GitHub's price list does not have these labels, so they cost what the smallest paid runner does, in public repositories too.`);
     }
-    decision = decide({ ...result, canOverride: !!pr && !!label }, policy);
+    decision = decide({ ...result, canOverride: !!pr && !!label2 }, policy);
     if (result.lifted && decision.code !== "override") notes.push(`The branch limits were lifted: ${result.override?.note}`);
   } catch (e) {
     if (e instanceof ConfigError) throw e;
@@ -8308,7 +8330,7 @@ async function main() {
     server = await askServer({ serverUrl, env, tokenless });
     decision = stricterDecision(decision, "answer" in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
   }
-  report(decision, result, publicRepo, notes, label, server);
+  report(decision, result, publicRepo, notes, label2, server);
 }
 try {
   await main();

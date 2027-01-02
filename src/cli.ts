@@ -444,6 +444,9 @@ async function runReport(): Promise<void> {
   section('By branch', r.branches);
   section('By workflow', r.workflows);
   section('By who started it', r.actors);
+  print(`\n${bold('By agent')}`);
+  print(table(r.agents.slice(0, 5).map((l) => [l.name, count(l.runs, 'run'), `${l.minutes} min`, usd(l.usd), l.evidence.length ? `from ${l.evidence.join(', ')}` : 'nothing points to an agent'])));
+  print(dim(`"${SELF} report --csv" says what shows the agent of each run.`));
   if (history.length >= 1000) print(yellow('\nGitHub lists at most 1,000 runs, so older ones are missing. Try fewer --days.'));
   print(dim(`\n${sourceNote('measured')}`));
   print(dim(`GitHub's invoice has the final word: "${SELF} reconcile" compares the two.`));

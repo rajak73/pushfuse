@@ -199,3 +199,29 @@ test('a run that finishes while its decision is still being made is settled at w
   const windows = await db.budgetWindow.findMany({ orderBy: { budgetId: 'asc' }, select: { usedUsdMicros: true } });
   assert.deepEqual(windows, [{ usedUsdMicros: 24_000n }, { usedUsdMicros: 24_000n }]);
 });
+
+test(`${PARALLEL} decisions at once for several agents pass no agent's limit, and give their windows back`, async (t) => {
+  const { app, db } = await setup(t);
+  const each = await budget(db, { scope: 'agent', repository: undefined, period: 'hour', limitPushes: 5 });
+  const claude = [{ kind: 'co-author' as const, value: 'noreply@anthropic.com' }];
+  // Copilot's runs, Claude's, and runs that point to both, which count for claude, copilot and unknown at once.
+  const kinds = [
+    { claims: { actor: 'Copilot' }, evidence: [], agents: ['copilot'] },
+    { claims: {}, evidence: claude, agents: ['claude'] },
+    { claims: { branch: 'copilot/fix' }, evidence: claude, agents: ['claude', 'copilot', 'unknown'] },
+  ];
+  const asked = runs((i) => ({ runId: 100 + i, sha: sha(i), ...kinds[i % 3]!.claims })).map((run, i) => ({ run, ...kinds[i % 3]! }));
+  const answers = await Promise.all(asked.map(({ run, evidence }) => decision(app, run, { evidence })));
+
+  const allowed = asked.filter((_, i) => answers[i]!.verdict === 'allow');
+  const windows = await db.budgetWindow.findMany({ where: { budgetId: each.id } });
+  const pushes = (agent: string): number => windows.find((w) => w.agent === agent)?.pushes ?? 0;
+  // Enough runs of Claude and of Copilot alone ask to fill their windows, whichever get in first.
+  assert.deepEqual([pushes('claude'), pushes('copilot')], [5, 5]);
+  assert.ok(pushes('unknown') <= 5);
+  for (const agent of ['claude', 'copilot', 'unknown']) assert.equal(pushes(agent), count(allowed, (a) => a.agents.includes(agent)), agent);
+  await assertPushesAgree(db);
+
+  await Promise.all(answers.flatMap((a, i) => (a.reservation ? [release(app, asked[i]!.run, a.reservation.id)] : [])));
+  assert.ok((await assertPushesAgree(db)).every((n) => n === 0));
+});

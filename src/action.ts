@@ -7,7 +7,7 @@ import { DEFAULT_FAILURE_POLICY, type Decision, FAILURE_POLICIES, type FailurePo
 import { DEFAULT_JOB_REQUESTS, type Gap, type GateResult, gate } from './gate.ts';
 import { GitHub, GitHubError } from './github.ts';
 import { OVERRIDE_HOURS, checkOverride } from './override.ts';
-import { type ServerAnswer, askServer, badServerUrl, serverDecision, serverTable } from './server.ts';
+import { type ServerAnswer, askServer, badServerUrl, markdown, serverDecision, serverTable } from './server.ts';
 
 interface EventCommit {
   message?: string;
@@ -159,9 +159,6 @@ function runAgent(event: Event): Attribution {
     commits: commits.map((c) => ({ authorEmail: c.author?.email, message: c.message })),
   });
 }
-
-/** Text that Markdown shows as it is, whatever a branch name holds. */
-const markdown = (s: string): string => s.replace(/[\\`*_[\]<>|~]/g, '\\$&');
 
 /** Standard runners are free in public repositories, but larger and unknown ones are not. */
 const showsDollars = (result: GateResult, publicRepo: boolean): boolean => !publicRepo || result.usage.repoUsd > 0;

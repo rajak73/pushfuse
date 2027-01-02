@@ -22,6 +22,8 @@ From a push, the hook reads the commits the push brings in: those on no branch o
 
 On a PushFuse server the accounts and the branch come from GitHub alone. The account that started the run and the branch come from the run's OIDC token. The account that started the attempt comes from the `workflow_run` webhook once that is in. On a first attempt both accounts are the same. A run may send the rest: who opened the pull request and what its commits show. The server works out again what each piece shows, so a run cannot name an account or claim an agent its evidence does not show. On a re-run whose webhook is not in yet, the server can know less than the job does. The action's summary then shows both answers.
 
+On a PushFuse server a budget can count the runs of one agent, or of each agent on its own. A run counts for the agent it is for. A run whose answer is `unknown` counts for `unknown` and for every agent its evidence names, so that evidence for a second agent never takes a run out of the first one's budget. A run with no evidence counts for no agent. A budget names its agent the way `PUSHFUSE_AGENT` does, by its id or its login: `claude`, `claude[bot]` and `Claude` are one agent.
+
 The evidence never holds a person's name or address. From a commit, pushfuse reads only the address, and keeps it only when it is an agent's. A trailer line with more than one address names no one, since one of them could be a person's. A value with a space, a control character or a character that changes how text shows, such as one that turns it around, is not read, so no value can pass for more than one piece of evidence or show as something else.
 
 ## How the answer is reached

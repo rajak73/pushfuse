@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { releasePath } from '@pushfuse/core/api';
+import { type DecisionResponse, releasePath } from '@pushfuse/core/api';
+import { attributeEvidence, evidenceFor } from '@pushfuse/core/attribution';
 import { generateKeyPair } from 'jose';
 import { githubActionsTokens } from '../src/auth/oidc.ts';
-import { HOLD_MS } from '../src/budgets/decide.ts';
+import { HOLD_MS, countedAgents } from '../src/budgets/decide.ts';
 import { expireReservations } from '../src/budgets/settle.ts';
 import { drain, workOnce } from '../src/webhooks/worker.ts';
 import { NOW, ask, budget, decision, setup } from './asking.ts';
@@ -576,4 +577,171 @@ test('the default branch is found from the repository, and a repository the serv
   const answer = await decision(app, { repository: 'acme/site', repositoryId: SITE.id });
   assert.equal(answer.budgets.length, 1);
   assert.equal(answer.budgets[0]?.pushes, 1);
+});
+
+/** What a run from Claude Code sends: a commit co-authored by Claude. */
+const CLAUDE = { evidence: [{ kind: 'co-author' as const, value: 'noreply@anthropic.com' }] };
+
+test('an agent budget counts only the runs of its agent, in one repository or in every one', async (t) => {
+  const { app, db } = await setup(t);
+  const claude = await budget(db, { scope: 'agent', agent: 'claude', repository: undefined, limitPushes: 1 });
+  const copilot = await budget(db, { scope: 'agent', agent: 'Copilot', limitUsd: 1 });
+  const site = { repository: 'acme/site', repositoryId: SITE.id };
+
+  const first = await decision(app, { runId: 1, sha: 'a'.repeat(40) }, CLAUDE);
+  assert.equal(first.verdict, 'allow');
+  assert.deepEqual(first.budgets.map((b) => [b.id, b.agent, b.pushes]), [[claude.id, 'claude', 1]]);
+  // A push of another repository of the account counts in the same budget.
+  const second = await decision(app, { ...site, runId: 2, sha: 'b'.repeat(40) }, CLAUDE);
+  assert.equal(second.verdict, 'block');
+  assert.equal(second.rule, `budget:${claude.id}`);
+  assert.equal(
+    second.explanation,
+    'This push would pass the daily budget of agent claude in acme: 1 of 1 pushes are used. Agent: claude, likely: a commit is co-authored by noreply@anthropic.com.',
+  );
+  // A run that nothing shows an agent for counts in no agent budget.
+  assert.deepEqual((await decision(app, { runId: 3, sha: 'c'.repeat(40) }, { evidence: [] })).budgets, []);
+
+  // Copilot's budget counts acme/app only.
+  const copilotRun = (run: RunClaims) => decision(app, { actor: 'Copilot', ...run }, { estimate: 600_000, evidence: [] });
+  assert.equal((await copilotRun({ runId: 4, sha: 'd'.repeat(40) })).verdict, 'allow');
+  assert.deepEqual((await copilotRun({ ...site, runId: 5, sha: 'e'.repeat(40) })).budgets, []);
+  const over = await copilotRun({ runId: 6, sha: 'f'.repeat(40) });
+  assert.equal(over.verdict, 'block');
+  assert.equal(
+    over.explanation,
+    'This run would pass the daily budget of agent copilot in acme/app: $0.60 of $1.00 is used or held, and the run needs $0.60. ' +
+      'Agent: copilot, confirmed: the run was started by Copilot and this attempt was started by Copilot.',
+  );
+  assert.deepEqual(over.budgets.map((b) => [b.id, b.scope, b.agent, b.usedUsdMicros]), [[copilot.id, 'agent', 'copilot', 600_000]]);
+});
+
+test('a budget of each agent counts each on its own, and a run it cannot name counts for unknown and every agent it may be', async (t) => {
+  const { app, db } = await setup(t);
+  const each = await budget(db, { scope: 'agent', limitPushes: 1 });
+  const counted = (a: DecisionResponse) => a.budgets.map((b) => [b.agent, b.pushes]);
+
+  assert.deepEqual(counted(await decision(app, { runId: 1, actor: 'Copilot', sha: 'a'.repeat(40) }, { evidence: [] })), [['copilot', 1]]);
+
+  // Claude's trailer on a branch named for Copilot: the evidence points to both, so the run's agent is unknown. It
+  // counts for unknown, and for both agents, so that evidence for a second agent never takes it out of a budget.
+  // Claude's window has room, and Copilot's does not.
+  const both = await decision(app, { runId: 2, branch: 'copilot/fix', sha: 'b'.repeat(40) }, CLAUDE);
+  assert.equal(both.verdict, 'block');
+  assert.equal(both.rule, `budget:${each.id}`);
+  assert.equal(
+    both.explanation,
+    'This push would pass the daily budget of each agent in acme/app, for agent copilot: 1 of 1 pushes are used. ' +
+      'Agent: unknown: the evidence points to more than one agent: the branch is copilot/fix and a commit is co-authored by noreply@anthropic.com.',
+  );
+  assert.deepEqual(counted(both), [['claude', 0], ['copilot', 1], ['unknown', 0]]);
+  assert.deepEqual(counted(await decision(app, { runId: 3, sha: 'c'.repeat(40) }, CLAUDE)), [['claude', 1]]);
+
+  await db.budget.update({ where: { id: each.id }, data: { limitPushes: 2 } });
+  assert.deepEqual(counted(await decision(app, { runId: 4, branch: 'copilot/fix', sha: 'd'.repeat(40) }, CLAUDE)), [
+    ['claude', 2],
+    ['copilot', 2],
+    ['unknown', 1],
+  ]);
+  const windows = await db.budgetWindow.findMany({ where: { budgetId: each.id }, orderBy: { agent: 'asc' } });
+  assert.deepEqual(
+    windows.map((w) => [w.branch, w.agent, w.pushes]),
+    [
+      ['', 'claude', 2],
+      ['', 'copilot', 2],
+      ['', 'unknown', 1],
+    ],
+  );
+});
+
+test('a run counts in the window of the id its agent has, whichever of its names the evidence gives', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { scope: 'agent', limitPushes: 5 });
+  // The name Copilot's trailers give it, in a no-reply address: no account's, but a commit can carry it.
+  const answer = await decision(app, { runId: 11 }, { evidence: [{ kind: 'commit-author', value: 'copilot-swe-agent[bot]@users.noreply.github.com' }] });
+  assert.deepEqual(answer.budgets.map((b) => [b.agent, b.pushes]), [['copilot', 1]]);
+});
+
+test('the agents a run counts for are taken in one order, whichever order its evidence names them in', async (t) => {
+  const { db } = await setup(t);
+  const claudeFirst = attributeEvidence([evidenceFor('co-author', 'noreply@anthropic.com'), evidenceFor('branch', 'copilot/fix')]);
+  const copilotFirst = attributeEvidence([evidenceFor('co-author', '1+Copilot@users.noreply.github.com'), evidenceFor('branch', 'claude/fix')]);
+  assert.deepEqual(countedAgents(claudeFirst), countedAgents(copilotFirst));
+  // Settling takes them in Postgres's order for text COLLATE "C", which is not that of every collation for these.
+  const apps = attributeEvidence([evidenceFor('commit-author', 'renovate[bot]@users.noreply.github.com'), evidenceFor('co-author', 'renovate-x[bot]@users.noreply.github.com')]);
+  const ids = countedAgents(apps);
+  const [{ sorted } = { sorted: [] }] = await db.$queryRaw<{ sorted: string[] }[]>`SELECT array_agg(a ORDER BY a COLLATE "C") AS sorted FROM unnest(${ids}::text[]) a`;
+  assert.deepEqual(ids, sorted);
+  assert.deepEqual(ids, ['renovate-x[bot]', 'renovate[bot]', 'unknown']);
+});
+
+test('an action that sends no evidence is not shown agent budgets, which count and stop its runs all the same', async (t) => {
+  const { app, db } = await setup(t);
+  const daily = await budget(db, { limitUsd: 10 });
+  const copilot = await budget(db, { scope: 'agent', agent: 'copilot', repository: undefined, limitPushes: 1 });
+  // As pushfuse 1.3 asks: no evidence, and an answer with a scope it does not know would not fit its contract.
+  const older = async (run: RunClaims): Promise<DecisionResponse> => {
+    const res = await ask(app, { actor: 'Copilot', ...run });
+    assert.equal(res.statusCode, 200, res.body);
+    return res.json();
+  };
+
+  const first = await older({ runId: 1, sha: 'a'.repeat(40) });
+  assert.equal(first.verdict, 'allow');
+  assert.deepEqual(first.budgets.map((b) => b.id), [daily.id]);
+  const stopped = await older({ runId: 2, sha: 'b'.repeat(40) });
+  assert.equal(stopped.verdict, 'block');
+  assert.equal(stopped.rule, `budget:${copilot.id}`);
+  assert.deepEqual(stopped.budgets.map((b) => b.id), [daily.id]);
+  assert.equal((await db.budgetWindow.findFirstOrThrow({ where: { budgetId: copilot.id } })).pushes, 1);
+
+  // The whole answer is kept: a job of the same run that reads agent budgets is shown them.
+  const newer = await decision(app, { actor: 'Copilot', runId: 2, sha: 'b'.repeat(40) }, { evidence: [] });
+  assert.equal(newer.id, stopped.id);
+  assert.deepEqual(newer.budgets.map((b) => b.id).sort(), [daily.id, copilot.id].sort());
+  assert.deepEqual((await older({ runId: 2, sha: 'b'.repeat(40) })).budgets.map((b) => b.id), [daily.id]);
+});
+
+test('a run attempt that held nothing counts in the budgets of the agent it is for', async (t) => {
+  const { app, db } = await setup(t);
+  const each = await budget(db, { scope: 'agent', repository: undefined, limitPushes: 0 });
+  const windows = async () => (await db.budgetWindow.findMany({ where: { budgetId: each.id }, orderBy: { agent: 'asc' } })).map((w) => [w.agent, w.usedUsdMicros, w.pushes]);
+  const finished = async (id: number, run: { attempt?: number; actor?: string; triggeringActor?: string } = {}) => {
+    const attempt = run.attempt ?? 1;
+    assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id: id * 10 + attempt, runId: id, attempt }))).statusCode, 202);
+    assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id, ...run }))).statusCode, 202);
+    await drain(db);
+  };
+
+  // A run of Copilot's that never asked: the accounts in its webhook show the agent.
+  await finished(7201, { actor: 'Copilot', triggeringActor: 'Copilot' });
+  assert.deepEqual(await windows(), [['copilot', 24_000n, 0]]);
+  // A person's push from Claude Code that the budget stopped: only what it sent showed the agent, and it counts for
+  // the agent it was stopped for.
+  assert.equal((await decision(app, { runId: 7202 }, CLAUDE)).verdict, 'block');
+  await finished(7202);
+  assert.deepEqual(await windows(), [
+    ['claude', 24_000n, 0],
+    ['copilot', 24_000n, 0],
+  ]);
+  // Its failed jobs run again, and the job that asks is not one of them. The commits are the same, so what the first
+  // attempt sent still shows the agent.
+  await finished(7202, { attempt: 2 });
+  assert.deepEqual(await windows(), [
+    ['claude', 48_000n, 0],
+    ['copilot', 24_000n, 0],
+  ]);
+  // A run that nothing shows an agent for counts in no agent's budget. Each answer is kept, to be explained.
+  await finished(7203);
+  assert.equal((await windows()).length, 2);
+  const kept = await db.runAttribution.findMany({
+    orderBy: [{ githubRunId: 'asc' }, { runAttempt: 'asc' }],
+    select: { githubRunId: true, runAttempt: true, agent: true, confidence: true },
+  });
+  assert.deepEqual(kept, [
+    { githubRunId: 7201n, runAttempt: 1, agent: 'copilot', confidence: 'confirmed' },
+    { githubRunId: 7202n, runAttempt: 1, agent: 'claude', confidence: 'likely' },
+    { githubRunId: 7202n, runAttempt: 2, agent: 'claude', confidence: 'likely' },
+    { githubRunId: 7203n, runAttempt: 1, agent: null, confidence: 'unknown' },
+  ]);
 });

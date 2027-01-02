@@ -7526,6 +7526,11 @@ function attribute(evidence) {
 }
 var attributeFacts = (facts) => attribute(gather(facts));
 var attributeEvidence = (found) => attribute(settle(found));
+function parseAgentId(value) {
+  const id = lower(value.trim());
+  if (!ID.test(id) || UNNAMED.has(id) || OFF.has(id)) return void 0;
+  return agentOfId(id) ?? UNKNOWN;
+}
 var PHRASE = {
   actor: (v) => `the run was started by ${v}`,
   "triggering-actor": (v) => `this attempt was started by ${v}`,
@@ -8122,7 +8127,7 @@ import { setTimeout as sleep2 } from "node:timers/promises";
 var DECISIONS_PATH = "/v1/decisions";
 var audienceFor = (serverUrl) => new URL(serverUrl).origin;
 var VERDICTS = ["allow", "warn", "block", "require-approval"];
-var SCOPES = ["org", "repository", "branch"];
+var SCOPES = ["org", "repository", "branch", "agent"];
 var PERIODS = ["hour", "day", "month"];
 var ON_EXCEED = ["warn", "block"];
 var RUN_EVIDENCE = ["pull-request-author", "commit-author", "co-author"];
@@ -8137,19 +8142,22 @@ var time = (v, at) => typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v 
 var count = (v, at) => Number.isSafeInteger(v) && v >= 0 ? v : fail(at, "a whole number, 0 or more");
 var nullable = (check) => (v, at) => v === null ? null : check(v, at);
 var oneOf = (values) => (v, at) => values.includes(v) ? v : fail(at, values.map((x) => `"${x}"`).join(", ").replace(/, ([^,]*)$/, " or $1"));
+var agentId = (v, at) => typeof v === "string" && parseAgentId(v) === v ? v : fail(at, "an agent's id");
 var micros = count;
 function budgetUse(v, at) {
   const o = record(v, at);
+  const scope = oneOf(SCOPES)(o.scope, `${at}.scope`);
   return {
     id: text(o.id, `${at}.id`),
-    scope: oneOf(SCOPES)(o.scope, `${at}.scope`),
+    scope,
     period: oneOf(PERIODS)(o.period, `${at}.period`),
     onExceed: oneOf(ON_EXCEED)(o.onExceed, `${at}.onExceed`),
     windowStart: time(o.windowStart, `${at}.windowStart`),
     usedUsdMicros: micros(o.usedUsdMicros, `${at}.usedUsdMicros`),
     limitUsdMicros: nullable(micros)(o.limitUsdMicros, `${at}.limitUsdMicros`),
     pushes: count(o.pushes, `${at}.pushes`),
-    limitPushes: nullable(count)(o.limitPushes, `${at}.limitPushes`)
+    limitPushes: nullable(count)(o.limitPushes, `${at}.limitPushes`),
+    ...scope === "agent" ? { agent: agentId(o.agent, `${at}.agent`) } : {}
   };
 }
 function reservation(v, at) {
@@ -8288,7 +8296,12 @@ function serverDecision({ verdict, explanation }) {
   if (verdict === "warn") return { verdict, code: "budget-warning", message: explanation };
   return { verdict, code: "within-limits", message: explanation };
 }
+var markdown = (s) => s.replace(/[\\`*_[\]<>|~]/g, "\\$&");
 var SCOPES2 = { org: "The account", repository: "This repository", branch: "This branch" };
+function scopeOf(b) {
+  if (b.scope !== "agent") return SCOPES2[b.scope];
+  return b.agent === UNKNOWN ? "Unknown agents" : `Agent ${markdown(b.agent)}`;
+}
 var PERIODS2 = { hour: "this hour", day: "today", month: "this month" };
 var pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
 function amounts(b, dollars, count2) {
@@ -8301,7 +8314,7 @@ function serverTable(budgets) {
   const rows = ["| PushFuse budget, in UTC | Used or held | Limit | When over |", "|---|---:|---:|---|"];
   for (const b of budgets) {
     const limit = amounts(b, b.limitUsdMicros ?? 0, b.limitPushes ?? 0);
-    rows.push(`| ${SCOPES2[b.scope]} ${PERIODS2[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === "block" ? "stops the build" : "warns"} |`);
+    rows.push(`| ${scopeOf(b)} ${PERIODS2[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === "block" ? "stops the build" : "warns"} |`);
   }
   return rows.join("\n");
 }
@@ -8395,7 +8408,6 @@ function runAgent(event) {
     commits: commits.map((c) => ({ authorEmail: c.author?.email, message: c.message }))
   });
 }
-var markdown = (s) => s.replace(/[\\`*_[\]<>|~]/g, "\\$&");
 var showsDollars = (result, publicRepo) => !publicRepo || result.usage.repoUsd > 0;
 function table(result, publicRepo) {
   const { usage, limits } = result;

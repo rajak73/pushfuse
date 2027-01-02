@@ -122,6 +122,17 @@ test('a run asks once, with a token made for that server alone and one key per r
   assert.match(r.summary, /\| The account this month \| \$41\.50 \| \$200\.00 \| warns \|/);
 });
 
+test("an agent budget's row names the agent whose window it is", async (t) => {
+  const base = answer().budgets[0]!;
+  const window = (agent: string, n: number) => ({ ...base, id: `9a41c0de-0000-4000-8000-00000000001${n}`, scope: 'agent' as const, agent, limitPushes: null });
+  const r = await withServer(t, always({ body: answer({ budgets: [window('claude', 1), window('dependabot[bot]', 2), window('unknown', 3)] }) }));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.summary, /\| Agent claude today \| \$0\.60 \| \$1\.00 \| stops the build \|/);
+  // Markdown shows a login as it is.
+  assert.match(r.summary, /\| Agent dependabot\\\[bot\\\] today \| \$0\.60 \|/);
+  assert.match(r.summary, /\| Unknown agents today \| \$0\.60 \|/);
+});
+
 test('a run sends the server only the evidence the server takes from a run, and is told when the server counts it otherwise', async (t) => {
   // A push from Claude Code, made as the person, on a branch named for Claude, in an attempt started again by an app.
   const author = { name: 'Sam Example', email: 'sam@example.com' };

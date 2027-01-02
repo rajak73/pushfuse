@@ -10,7 +10,7 @@ import {
   parseDecisionResponse,
   parseProblem,
 } from '@pushfuse/core/api';
-import type { Attribution } from '@pushfuse/core/attribution';
+import { type Attribution, UNKNOWN } from '@pushfuse/core/attribution';
 import { fromMicros, usd } from '@pushfuse/core/money';
 import type { Decision } from './decision.ts';
 import type { Gap } from './gate.ts';
@@ -175,7 +175,16 @@ export function serverDecision({ verdict, explanation }: DecisionResponse): Deci
   return { verdict, code: 'within-limits', message: explanation };
 }
 
-const SCOPES: Record<BudgetUse['scope'], string> = { org: 'The account', repository: 'This repository', branch: 'This branch' };
+/** Text that Markdown shows as it is, whatever a branch name holds. */
+export const markdown = (s: string): string => s.replace(/[\\`*_[\]<>|~]/g, '\\$&');
+
+const SCOPES: Record<Exclude<BudgetUse['scope'], 'agent'>, string> = { org: 'The account', repository: 'This repository', branch: 'This branch' };
+
+/** Which budget a row is: "This branch", or for an agent budget its agent's window, "Agent claude". */
+function scopeOf(b: BudgetUse): string {
+  if (b.scope !== 'agent') return SCOPES[b.scope];
+  return b.agent === UNKNOWN ? 'Unknown agents' : `Agent ${markdown(b.agent!)}`;
+}
 const PERIODS: Record<BudgetUse['period'], string> = { hour: 'this hour', day: 'today', month: 'this month' };
 const pushes = (n: number): string => `${n} ${n === 1 ? 'push' : 'pushes'}`;
 
@@ -192,7 +201,7 @@ export function serverTable(budgets: BudgetUse[]): string {
   const rows = ['| PushFuse budget, in UTC | Used or held | Limit | When over |', '|---|---:|---:|---|'];
   for (const b of budgets) {
     const limit = amounts(b, b.limitUsdMicros ?? 0, b.limitPushes ?? 0);
-    rows.push(`| ${SCOPES[b.scope]} ${PERIODS[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === 'block' ? 'stops the build' : 'warns'} |`);
+    rows.push(`| ${scopeOf(b)} ${PERIODS[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === 'block' ? 'stops the build' : 'warns'} |`);
   }
   return rows.join('\n');
 }

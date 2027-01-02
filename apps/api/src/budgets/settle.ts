@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { attributeFinished } from '../attribution.ts';
 import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import { HttpProblem } from '../problem.ts';
-import { branchCounted, budgetsFor, lockPush, lockRun, pullRequestBranch, windowFor } from './decide.ts';
-import { windowStart } from './windows.ts';
+import { branchCounted, budgetsFor, countedAgents, lockPush, lockRun, pullRequestBranch, slotsOf, windowFor } from './decide.ts';
 
 interface Held {
   id: string;
@@ -18,12 +18,12 @@ interface HeldWindow {
   countsPush: boolean;
 }
 
-/** The reservation's windows, in the budget order that decisions lock them in. */
+/** The reservation's windows, in the order that decisions lock them in: by budget, then by agent, as slotsOf gives them. */
 const windowsOf = (tx: Tx, reservationId: string) => tx.$queryRaw<HeldWindow[]>`
   SELECT rw.window_id AS "windowId", rw.usd_micros AS "usdMicros", rw.push, rw.counts_push AS "countsPush"
   FROM reservation_window rw JOIN budget_window w ON w.id = rw.window_id
   WHERE rw.reservation_id = ${reservationId}::uuid
-  ORDER BY w.budget_id`;
+  ORDER BY w.budget_id, w.agent COLLATE "C"`;
 
 /**
  * Put what a run was measured to cost in place of what it held, in every window it holds. `run` is for the
@@ -67,8 +67,9 @@ const PULL_REQUEST_RUNS = new Set(['pull_request', 'pull_request_target', 'pull_
 /**
  * Enter a run attempt that finished holding nothing: one that never asked, as when only its failed jobs are run
  * again and the job that asks is not one of them, or when its workflow leaves the action out; or one that a budget
- * stopped. What its jobs cost counts all the same, in every budget that applies to it and in the windows it started
- * in, so that the runs that do ask see it. It counts no push, as only a run that asks does.
+ * stopped. What its jobs cost counts all the same, in every budget that applies to it, those of the agent it is for
+ * among them, and in the windows it started in, so that the runs that do ask see it. It counts no push, as only a
+ * run that asks does.
  */
 async function enterUnreserved(tx: Tx, repositoryId: string, runId: bigint, runAttempt: number): Promise<Held | undefined> {
   const run = await tx.workflowRun.findUnique({
@@ -79,6 +80,8 @@ async function enterUnreserved(tx: Tx, repositoryId: string, runId: bigint, runA
       headBranch: true,
       headSha: true,
       headRepository: true,
+      actor: true,
+      triggeringActor: true,
       startedAt: true,
       createdAt: true,
       repository: { select: { orgId: true, fullName: true, defaultBranch: true } },
@@ -89,10 +92,9 @@ async function enterUnreserved(tx: Tx, repositoryId: string, runId: bigint, runA
   const pullRequest = PULL_REQUEST_RUNS.has(run.event);
   const branch = branchCounted(pullRequest ? pullRequestBranch(run, fullName) : run.headBranch, pullRequest, defaultBranch);
   const at = run.startedAt ?? run.createdAt;
+  const agents = countedAgents(await attributeFinished(tx, { orgId, repositoryId, runId, runAttempt }, run));
   const windows: string[] = [];
-  for (const budget of await budgetsFor(tx, orgId, repositoryId, branch)) {
-    windows.push(await windowFor(tx, orgId, { budget, branch: budget.scope === 'branch' ? branch! : '', windowStart: windowStart(budget.period, at) }));
-  }
+  for (const slot of slotsOf(await budgetsFor(tx, orgId, repositoryId, branch, agents), branch, agents, at)) windows.push(await windowFor(tx, orgId, slot));
   const id = randomUUID();
   await tx.reservation.create({
     data: {

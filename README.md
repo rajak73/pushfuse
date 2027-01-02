@@ -194,7 +194,7 @@ A branch can change its own workflow files, and with them the inputs it passes t
 
 #### One budget for the whole account
 
-The limits above count one repository. With `server-url`, the action also asks a [PushFuse server](apps/api/README.md), which keeps budgets across every repository of an account: dollars, pushes or both in a calendar hour, day or month, for the account, for a repository, or for each of its branches. The job has to be able to prove which run it is, so it needs `id-token: write`:
+The limits above count one repository. With `server-url`, the action also asks a [PushFuse server](apps/api/README.md), which keeps budgets across every repository of an account: dollars, pushes or both in a calendar hour, day or month, for the account, for a repository, for each of its branches, or for an agent such as Claude or Copilot. The job has to be able to prove which run it is, so it needs `id-token: write`:
 
 ```yaml
     permissions:
@@ -219,7 +219,7 @@ The limits above count one repository. With `server-url`, the action also asks a
   | The server failed or did not answer, twice, or its answer does not fit the API | `unavailable` | warn | warn | block |
 
   GitHub gives no token to a pull request from a fork, and may give none to Dependabot's. Their authors can't change that, so it counts as `unavailable`.
-- **The server is told which agent the run is for.** It takes the accounts and the branch from GitHub. From the action it takes only what the event shows of the pull request's author and the commits, and only pieces that point to an agent, never a person's name or address. [How the agent is found](docs/agents.md).
+- **The server is told which agent the run is for.** It takes the accounts and the branch from GitHub. From the action it takes only what the event shows of the pull request's author and the commits, and only pieces that point to an agent, never a person's name or address. [How the agent is found](docs/agents.md). An agent budget counts the runs of its agent, and the summary shows its row as `Agent claude today`.
 - **Without `server-url` nothing changes.** The action sends nothing to anyone but GitHub.
 
 ## Limits

@@ -37,7 +37,9 @@ const answer: DecisionResponse = {
 test('a decision reads back as it was written, without fields this version does not know', () => {
   assert.deepEqual(parseDecisionResponse(JSON.parse(JSON.stringify(answer))), answer);
   const newer = { ...answer, policyVersion: 7, budgets: [{ ...answer.budgets[0], agent: 'codex' }] };
-  assert.deepEqual(parseDecisionResponse(newer), answer);
+  assert.deepEqual(parseDecisionResponse(newer), answer, 'only an agent budget names an agent');
+  const agents = { ...answer, budgets: [{ ...answer.budgets[0], scope: 'agent', agent: 'codex' }, { ...answer.budgets[0], scope: 'agent', agent: 'dependabot[bot]' }] };
+  assert.deepEqual(parseDecisionResponse(agents), agents);
   assert.deepEqual(parseDecisionResponse({ ...answer, reservation: null, rule: 'budget:bud_1', verdict: 'block' }).reservation, null);
 });
 
@@ -50,7 +52,10 @@ test('a decision of the wrong shape names the field', () => {
   wrong({ ...answer, budgets: undefined }, 'budgets should be a list');
   wrong({ ...answer, reservation: { ...answer.reservation, usdMicros: 1.5 } }, 'reservation.usdMicros should be a whole number, 0 or more');
   wrong({ ...answer, reservation: { ...answer.reservation, expiresAt: 'soon' } }, 'reservation.expiresAt should be a date and time');
-  wrong({ ...answer, budgets: [{ ...answer.budgets[0], scope: 'team' }] }, 'budgets[0].scope should be "org", "repository" or "branch"');
+  wrong({ ...answer, budgets: [{ ...answer.budgets[0], scope: 'team' }] }, 'budgets[0].scope should be "org", "repository", "branch" or "agent"');
+  for (const agent of [undefined, 'Codex', 'claude[bot]', '', 'codex**', 'a b', 7]) {
+    wrong({ ...answer, budgets: [{ ...answer.budgets[0], scope: 'agent', agent }] }, "budgets[0].agent should be an agent's id");
+  }
   wrong({ ...answer, budgets: [{ ...answer.budgets[0], pushes: -1 }] }, 'budgets[0].pushes should be a whole number, 0 or more');
   wrong({ ...answer, budgets: [{ ...answer.budgets[0], limitPushes: '20' }] }, 'budgets[0].limitPushes should be a whole number, 0 or more');
 });

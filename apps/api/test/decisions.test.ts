@@ -5,7 +5,7 @@ import { generateKeyPair } from 'jose';
 import { githubActionsTokens } from '../src/auth/oidc.ts';
 import { HOLD_MS } from '../src/budgets/decide.ts';
 import { expireReservations } from '../src/budgets/settle.ts';
-import { drain } from '../src/webhooks/worker.ts';
+import { drain, workOnce } from '../src/webhooks/worker.ts';
 import { NOW, ask, budget, decision, setup } from './asking.ts';
 import { SITE, deliver, installationEvent, installationRepositoriesEvent, workflowJobEvent, workflowRunEvent } from './github.ts';
 import { testApp } from './helpers.ts';
@@ -488,6 +488,21 @@ test('a run not heard of again counts at its estimate, until its measured cost c
   assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id: 7001 }))).statusCode, 202);
   await drain(db);
   assert.equal((await db.budgetWindow.findFirstOrThrow()).usedUsdMicros, 24_000n);
+});
+
+test('a backlog of webhooks does not keep reservations from expiring', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { limitUsd: 1 });
+  const answer = await decision(app, {}, { estimate: 100_000 });
+  for (const id of [1, 2, 3]) assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id, runId: 9000 + id, status: 'in_progress' }))).statusCode, 202);
+
+  const later = new Date(NOW.getTime() + HOLD_MS);
+  const pending = () => db.webhookDelivery.count({ where: { status: 'pending' } });
+  assert.equal(await workOnce(db, app.log, undefined, later, 2), true, 'a full batch, so more are waiting');
+  assert.equal(await pending(), 1);
+  assert.equal((await db.reservation.findUniqueOrThrow({ where: { id: answer.reservation!.id } })).status, 'committed');
+  assert.equal(await workOnce(db, app.log, undefined, later, 2), false);
+  assert.equal(await pending(), 0);
 });
 
 test('the default branch is found from the repository, and a repository the server knows too little of counts its branches', async (t) => {

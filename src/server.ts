@@ -1,5 +1,16 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { type BudgetUse, ContractError, DECISIONS_PATH, type DecisionResponse, audienceFor, parseDecisionResponse, parseProblem } from '@pushfuse/core/api';
+import {
+  type BudgetUse,
+  ContractError,
+  DECISIONS_PATH,
+  type DecisionRequest,
+  type DecisionResponse,
+  RUN_EVIDENCE,
+  audienceFor,
+  parseDecisionResponse,
+  parseProblem,
+} from '@pushfuse/core/api';
+import { type Attribution, UNKNOWN } from '@pushfuse/core/attribution';
 import { fromMicros, usd } from '@pushfuse/core/money';
 import type { Decision } from './decision.ts';
 import type { Gap } from './gate.ts';
@@ -25,7 +36,17 @@ export interface Asking {
    * cannot change that, so a missing token there is an outage of the check, not a missing permission.
    */
   tokenless: boolean;
+  /** What the action found of the agent the run is for, unless the event could not be read. */
+  agent?: Attribution;
 }
+
+/**
+ * The body the action sends: of what it found, the evidence the server may take from a run. The list is sent even
+ * when it is empty, as it tells the server that this action reads agent budgets.
+ */
+export const decisionRequest = (agent: Attribution | undefined): DecisionRequest => ({
+  evidence: (agent?.evidence ?? []).filter((e) => RUN_EVIDENCE.includes(e.kind)).map(({ kind, value }) => ({ kind, value })),
+});
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
@@ -61,10 +82,10 @@ function failure(error: unknown): string {
 }
 
 /** Ask the server whether this run may go on. Never throws: whatever keeps it from an answer is a gap. */
-export async function askServer({ serverUrl, env, tokenless }: Asking): Promise<ServerAnswer> {
+export async function askServer({ serverUrl, env, tokenless, agent }: Asking): Promise<ServerAnswer> {
   try {
     const token = await oidcToken(audienceFor(serverUrl), env, tokenless);
-    return { answer: await decisionFor(serverUrl, token, env) };
+    return { answer: await decisionFor(serverUrl, token, env, JSON.stringify(decisionRequest(agent))) };
   } catch (error) {
     if (error instanceof Unanswered) return { gap: error.gap };
     return { gap: { kind: 'unavailable', detail: `pushfuse could not ask the PushFuse server: ${(error as Error).message}` } };
@@ -95,7 +116,7 @@ async function oidcToken(audience: string, env: NodeJS.ProcessEnv, tokenless: bo
 }
 
 /** POST /v1/decisions, once more when it got no answer or the server failed. The key makes that safe. */
-async function decisionFor(serverUrl: string, token: string, env: NodeJS.ProcessEnv): Promise<DecisionResponse> {
+async function decisionFor(serverUrl: string, token: string, env: NodeJS.ProcessEnv, body: string): Promise<DecisionResponse> {
   if (!env.GITHUB_RUN_ID) throw unanswered('unavailable', 'GITHUB_RUN_ID is not set, so the PushFuse server could not be asked');
   const url = new URL(`${serverUrl.replace(/\/+$/, '')}${DECISIONS_PATH}`);
   const headers = {
@@ -109,7 +130,7 @@ async function decisionFor(serverUrl: string, token: string, env: NodeJS.Process
     const last = attempt === 2;
     let res: Response;
     try {
-      res = await fetch(url, { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+      res = await fetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
     } catch (error) {
       if (last) throw unanswered('unavailable', `The PushFuse server did not answer: ${failure(error)}`);
       await sleep(RETRY_AFTER_MS);
@@ -154,7 +175,16 @@ export function serverDecision({ verdict, explanation }: DecisionResponse): Deci
   return { verdict, code: 'within-limits', message: explanation };
 }
 
-const SCOPES: Record<BudgetUse['scope'], string> = { org: 'The account', repository: 'This repository', branch: 'This branch' };
+/** Text that Markdown shows as it is, whatever a branch name holds. */
+export const markdown = (s: string): string => s.replace(/[\\`*_[\]<>|~]/g, '\\$&');
+
+const SCOPES: Record<Exclude<BudgetUse['scope'], 'agent'>, string> = { org: 'The account', repository: 'This repository', branch: 'This branch' };
+
+/** Which budget a row is: "This branch", or for an agent budget its agent's window, "Agent claude". */
+function scopeOf(b: BudgetUse): string {
+  if (b.scope !== 'agent') return SCOPES[b.scope];
+  return b.agent === UNKNOWN ? 'Unknown agents' : `Agent ${markdown(b.agent!)}`;
+}
 const PERIODS: Record<BudgetUse['period'], string> = { hour: 'this hour', day: 'today', month: 'this month' };
 const pushes = (n: number): string => `${n} ${n === 1 ? 'push' : 'pushes'}`;
 
@@ -171,7 +201,7 @@ export function serverTable(budgets: BudgetUse[]): string {
   const rows = ['| PushFuse budget, in UTC | Used or held | Limit | When over |', '|---|---:|---:|---|'];
   for (const b of budgets) {
     const limit = amounts(b, b.limitUsdMicros ?? 0, b.limitPushes ?? 0);
-    rows.push(`| ${SCOPES[b.scope]} ${PERIODS[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === 'block' ? 'stops the build' : 'warns'} |`);
+    rows.push(`| ${scopeOf(b)} ${PERIODS[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === 'block' ? 'stops the build' : 'warns'} |`);
   }
   return rows.join('\n');
 }

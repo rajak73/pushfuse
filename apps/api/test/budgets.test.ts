@@ -20,6 +20,10 @@ test('a budget is checked before it is stored', async (t) => {
     [{ limitUsd: -1 }, 'The dollar limit should be a number, 0 or more.'],
     [{ limitUsd: Number.NaN }, 'The dollar limit should be a number, 0 or more.'],
     [{ limitPushes: 1.5 }, 'The push limit should be a whole number, 0 or more.'],
+    [{ agent: 'claude' }, 'Only an agent budget names an agent.'],
+    [{ scope: 'agent', agent: 'two words' }, '"two words" is not an agent: name one such as claude or copilot, a GitHub App by its login, or unknown.'],
+    [{ scope: 'agent', agent: '1' }, '"1" is not an agent: name one such as claude or copilot, a GitHub App by its login, or unknown.'],
+    [{ scope: 'agent', repository: 'beta/app' }, 'The App of acme cannot see beta/app.'],
   ];
   for (const [over, message] of cases) await assert.rejects(addBudget(db, { ...base, ...over }), refused(message));
   assert.equal(await db.budget.count(), 0);
@@ -30,6 +34,7 @@ test('a budget is checked before it is stored', async (t) => {
     id: '',
     scope: 'repository',
     target: 'acme/app',
+    agent: null,
     period: 'day',
     onExceed: 'block',
     limitUsdMicros: 5_500_000n,
@@ -59,6 +64,33 @@ test('the list shows what each budget holds in its current window', async (t) =>
     [org.id]: ['acme', 250_000n, 1],
     [branches.id]: ['acme/app', null, null],
   });
+});
+
+test('an agent budget is for one agent or each on its own, in one repository or in every one', async (t) => {
+  const { app, db } = await setup(t);
+  const base = { account: 'acme', scope: 'agent', period: 'day', onExceed: 'block', limitPushes: 5 } as const;
+  // An agent is named as pushfuse names it, by its id or its login.
+  const claude = await addBudget(db, { ...base, agent: 'claude[bot]' });
+  const each = await addBudget(db, { ...base, repository: 'acme/app' });
+  const unknown = await addBudget(db, { ...base, agent: 'Unknown' });
+  assert.deepEqual(
+    [claude, each, unknown].map((b) => [b.target, b.agent, b.usedUsdMicros, b.pushes]),
+    [
+      ['claude in acme', 'claude', 0n, 0],
+      ['each agent in acme/app', null, null, null],
+      ['unknown agents in acme', 'unknown', 0n, 0],
+    ],
+  );
+  await decision(app, {}, { estimate: 100_000, evidence: [{ kind: 'co-author', value: 'noreply@anthropic.com' }] });
+  const held = Object.fromEntries((await listBudgets(db, 'acme')).map((b) => [b.id, [b.usedUsdMicros, b.pushes]]));
+  assert.deepEqual(held, { [claude.id]: [100_000n, 1], [each.id]: [null, null], [unknown.id]: [0n, 0] });
+
+  // The database keeps the same rules, for a budget made some other way.
+  const { id: orgId } = await db.org.findFirstOrThrow({ where: { login: 'acme' } });
+  const raw = { orgId, period: 'day', onExceed: 'block', limitPushes: 1 } as const;
+  await assert.rejects(db.budget.create({ data: { ...raw, scope: 'org', agent: 'claude' } }), /budget_agent_scope/);
+  await assert.rejects(db.budget.create({ data: { ...raw, scope: 'agent', agent: 'Claude' } }), /budget_agent_id/);
+  await assert.rejects(db.budget.create({ data: { ...raw, scope: 'repository' } }), /budget_scope_repository/);
 });
 
 test('a disabled budget no longer applies, and keeps its windows', async (t) => {
@@ -109,8 +141,15 @@ test('npm run budgets adds, lists and disables budgets', async (t) => {
   assert.match((await cli(['list', 'acme'], env)).stdout, new RegExp(`${id}.*disabled`));
   assert.deepEqual(await cli(['list', 'beta'], env), { code: 0, stdout: 'beta has no budgets.\n', stderr: '' });
 
+  const agent = await cli(['add', 'acme', '--scope', 'agent', '--agent', 'claude', '--period', 'day', '--pushes', '3'], env);
+  assert.equal(agent.code, 0, agent.stderr);
+  assert.match(agent.stdout, /agent\s+claude in acme\s+day\s+3 pushes\s+\$0\.00, 0 pushes\s+block\s+active$/m);
+  const each = await cli(['add', 'acme', '--scope', 'agent', '--repository', 'acme/app', '--period', 'hour', '--usd', '2'], env);
+  assert.match(each.stdout, /agent\s+each agent in acme\/app\s+hour\s+\$2\.00\s+each agent\s+block\s+active$/m);
+
   const errors: [string[], Record<string, string>, RegExp][] = [
-    [['add', 'acme', '--scope', 'team', '--period', 'day', '--usd', '1'], env, /^The scope should be one of org, repository, branch, not "team"\.$/],
+    [['add', 'acme', '--scope', 'team', '--period', 'day', '--usd', '1'], env, /^The scope should be one of org, repository, branch, agent, not "team"\.$/],
+    [['add', 'acme', '--scope', 'org', '--agent', 'claude', '--period', 'day', '--usd', '1'], env, /^Only an agent budget names an agent\.$/],
     [['add', 'acme', '--scope', 'org', '--period', 'day', '--usd', 'lots'], env, /^--usd should be a number, not "lots"\.$/],
     [['add', 'acme', '--scope', 'org', '--usd', '1'], env, /^add needs --scope and --period\.$/],
     [['add', 'acme', '--scope', 'org', '--period', 'day', '--usd', '1', '--limit', '2'], env, /Unknown option '--limit'/],

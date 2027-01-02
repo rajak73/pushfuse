@@ -10,18 +10,21 @@ import { createDb } from '../db.ts';
 const USAGE = `Usage: npm run budgets -- <command>
 
   list <account>
-  add <account> --scope org|repository|branch [--repository owner/name] --period hour|day|month
-      [--usd <dollars>] [--pushes <count>] [--on-exceed block|warn]
+  add <account> --scope org|repository|branch|agent [--repository owner/name] [--agent <agent>]
+      --period hour|day|month [--usd <dollars>] [--pushes <count>] [--on-exceed block|warn]
   disable <account> <budget id>
 
 A budget blocks the runs that would pass it unless --on-exceed warn is given. A branch budget counts each
-branch of the repository on its own, except the default branch.`;
+branch of the repository on its own, except the default branch. An agent budget counts the runs of the agent
+that --agent names, such as claude, copilot, a GitHub App's login or unknown, and without --agent each agent
+on its own; with --repository in that repository only. A run that nothing shows an agent for counts in none.`;
 
 const table = (rows: BudgetSummary[]): string => {
   const lines = [['ID', 'SCOPE', 'FOR', 'PERIOD', 'LIMIT', 'USED NOW', 'ON EXCEED', 'STATE']];
   for (const b of rows) {
     const limit = [b.limitUsdMicros === null ? '' : usd(fromMicros(Number(b.limitUsdMicros))), b.limitPushes === null ? '' : `${b.limitPushes} pushes`].filter(Boolean).join(', ');
-    const used = b.usedUsdMicros === null ? 'each branch' : `${usd(fromMicros(Number(b.usedUsdMicros)))}, ${b.pushes} pushes`;
+    const apart = b.scope === 'branch' ? 'each branch' : 'each agent';
+    const used = b.usedUsdMicros === null ? apart : `${usd(fromMicros(Number(b.usedUsdMicros)))}, ${b.pushes} pushes`;
     lines.push([b.id, b.scope, b.target, b.period, limit, used, b.onExceed, b.disabled ? 'disabled' : 'active']);
   }
   const widths = lines[0]!.map((_, i) => Math.max(...lines.map((l) => l[i]!.length)));
@@ -32,7 +35,16 @@ async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { scope: { type: 'string' }, repository: { type: 'string' }, period: { type: 'string' }, usd: { type: 'string' }, pushes: { type: 'string' }, 'on-exceed': { type: 'string' }, help: { type: 'boolean' } },
+    options: {
+      scope: { type: 'string' },
+      repository: { type: 'string' },
+      agent: { type: 'string' },
+      period: { type: 'string' },
+      usd: { type: 'string' },
+      pushes: { type: 'string' },
+      'on-exceed': { type: 'string' },
+      help: { type: 'boolean' },
+    },
   });
   const [command, account, id] = positionals;
   if (values.help || !command || !account || !['list', 'add', 'disable'].includes(command) || (command === 'disable' && !id)) {
@@ -57,6 +69,7 @@ async function main(argv: string[]): Promise<number> {
         account,
         scope: parseScope(values.scope),
         ...(values.repository === undefined ? {} : { repository: values.repository }),
+        ...(values.agent === undefined ? {} : { agent: values.agent }),
         period: parsePeriod(values.period),
         onExceed: parseOnExceed(values['on-exceed'] ?? 'block'),
         ...(limitUsd === undefined ? {} : { limitUsd }),

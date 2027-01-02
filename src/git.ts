@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+import type { CommitFacts } from '@pushfuse/core/attribution';
 import type { PushScenario } from './triggers.ts';
 
-function gitOutput(cwd: string, args: string[], env = process.env): string {
-  return execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20 });
+function gitOutput(cwd: string, args: string[], env = process.env, input?: string): string {
+  return execFileSync('git', args, { cwd, env, encoding: 'utf8', input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 64 << 20 });
 }
 
 export function git(cwd: string, ...args: string[]): string {
@@ -59,6 +60,41 @@ export function pushScenario(
     files: from ? changedFiles(cwd, `${from}..${to}`) : undefined,
     prFiles: pullRequest ? changedFiles(cwd, `refs/remotes/${remote}/${base}...${to}`) : undefined,
   };
+}
+
+/** How many of the commits a push adds are read for who wrote them, newest first. */
+const MAX_COMMITS = 50;
+
+/**
+ * The authors' addresses and the messages of the commits a push brings in: those on neither the branch's tip at the
+ * remote, `from`, nor any branch of any remote this clone knows. So the commits that a merge or a rebase takes from
+ * main, which an earlier push brought in, are not read again, and neither are those on another remote, such as the
+ * one a fork was made from. With nothing to compare with, as in a new clone's first push to a URL, nothing tells which
+ * commits are new, so none are read. Authors' names are never read, and a partial clone fetches nothing for this.
+ */
+export function pushedCommits(cwd: string, to: string, from?: string): CommitFacts[] {
+  // Each commit once, as many branches are often at the same one.
+  const remoteTips = [...new Set((tryGit(cwd, 'for-each-ref', '--format=%(objectname)', 'refs/remotes/') ?? '').split('\n').filter(Boolean))];
+  const log = (known: string[]): CommitFacts[] | undefined => {
+    let out: string;
+    try {
+      // The commits to leave out go in on stdin, as there can be more branches than a command line holds.
+      // A signature would come before the author's address, so it is never shown.
+      const args = ['log', '-z', '--no-show-signature', `--max-count=${MAX_COMMITS}`, '--format=%ae%n%B', '--stdin', to, '--'];
+      out = gitOutput(cwd, args, { ...process.env, GIT_NO_LAZY_FETCH: '1' }, known.map((ref) => `^${ref}\n`).join(''));
+    } catch {
+      return undefined;
+    }
+    return out
+      .split('\0')
+      .filter(Boolean)
+      .map((record) => {
+        const newline = record.indexOf('\n');
+        return newline < 0 ? { authorEmail: record } : { authorEmail: record.slice(0, newline), message: record.slice(newline + 1) };
+      });
+  };
+  // This clone may not have `from`, when someone else pushed it.
+  return (from ? log([from, ...remoteTips]) : undefined) ?? (remoteTips.length > 0 ? log(remoteTips) : undefined) ?? [];
 }
 
 /** "owner/name" from a GitHub remote URL. */

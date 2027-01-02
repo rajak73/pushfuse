@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ConfigError, loadConfig } from '../src/config.ts';
+import { Prisma } from '../src/generated/prisma/client.ts';
 import { API_ROOT, testApp, testDatabase } from './helpers.ts';
 
 test('the health check answers without asking the database', async (t) => {
@@ -28,6 +29,23 @@ test('errors leave as application/problem+json, and say nothing about the server
   assert.match(failed.headers['content-type'] as string, /^application\/problem\+json/);
   assert.deepEqual(failed.json(), { type: 'about:blank', title: 'Internal Server Error', status: 500, detail: 'The server failed. The error was logged.' });
   assert.doesNotMatch(failed.body, /hunter2|db\.internal/);
+});
+
+test('a server that cannot start a transaction in time answers 503, so that the run asks again', async (t) => {
+  const { app } = await testApp(t);
+  // What Prisma throws when every connection stays busy for longer than maxWait, as seen with 50 runs of one
+  // account asking at once on a loaded machine.
+  const busy = new Prisma.PrismaClientKnownRequestError('Transaction API error: Unable to start a transaction in the given time.', {
+    code: 'P2028',
+    clientVersion: Prisma.prismaVersion.client,
+  });
+  app.get('/v1/busy', async () => {
+    throw busy;
+  });
+  const res = await app.inject({ method: 'GET', url: '/v1/busy' });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.headers['retry-after'], '1');
+  assert.deepEqual(res.json(), { type: 'about:blank', title: 'Service Unavailable', status: 503, detail: 'The server is too busy to answer now. Ask again.' });
 });
 
 test('the settings are checked at start, and every problem is named at once', () => {

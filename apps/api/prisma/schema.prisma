@@ -35,6 +35,7 @@ model Org {
   decisions       Decision[]
   reservations    Reservation[]
   heldWindows     ReservationWindow[]
+  attributions    RunAttribution[]
 
   @@map("org")
 }
@@ -86,6 +87,7 @@ model Repository {
   budgets        Budget[]
   decisions      Decision[]
   reservations   Reservation[]
+  attributions   RunAttribution[]
 
   @@index([orgId])
   @@map("repository")
@@ -214,6 +216,7 @@ enum BudgetScope {
   org
   repository
   branch
+  agent
 }
 
 enum BudgetPeriod {
@@ -229,15 +232,19 @@ enum OnExceed {
 
 /// A limit on what runs may cost or how many pushes may start them, in each calendar hour, day or month (UTC).
 /// An org budget counts every repository of the account, a repository budget one repository, and a branch budget
-/// each branch of one repository on its own, except the default branch.
+/// each branch of one repository on its own, except the default branch. An agent budget counts the runs of one
+/// agent, or of each agent on its own, in one repository or in all of them.
 model Budget {
   id             String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   orgId          String         @map("org_id") @db.Uuid
   org            Org            @relation(fields: [orgId], references: [id], onDelete: Cascade)
-  /// Null for an org budget, set for the others.
+  /// Null for an org budget and for an agent budget of every repository, set for the others.
   repositoryId   String?        @map("repository_id") @db.Uuid
   repository     Repository?    @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
   scope          BudgetScope
+  /// For an agent budget, the agent it counts, as parseAgentId of @pushfuse/core/attribution gives it: "unknown" for
+  /// the runs whose agent cannot be named. Null when it counts each agent on its own, and for the other budgets.
+  agent          String?
   period         BudgetPeriod
   onExceed       OnExceed       @map("on_exceed")
   /// At least one of the two limits is set.
@@ -262,6 +269,8 @@ model BudgetWindow {
   budget        Budget              @relation(fields: [budgetId], references: [id], onDelete: Cascade)
   /// The branch, for a branch budget. Empty for the others, so that the unique key needs no NULL.
   branch        String              @default("")
+  /// The agent, for an agent budget that counts each agent on its own. Empty for the others.
+  agent         String              @default("")
   windowStart   DateTime            @map("window_start") @db.Timestamptz(3)
   /// What the runs in this window hold: their estimate while they run, then what they were measured to cost.
   usedUsdMicros BigInt              @default(0) @map("used_usd_micros")
@@ -269,7 +278,7 @@ model BudgetWindow {
   pushKeys      WindowPush[]
   reservations  ReservationWindow[]
 
-  @@unique([budgetId, branch, windowStart])
+  @@unique([budgetId, branch, agent, windowStart])
   @@map("budget_window")
 }
 
@@ -309,7 +318,7 @@ model Decision {
   /// The run as the OIDC token described it: repository, ref, branch, commit, event, actor and workflow, and the
   /// push it counted as.
   subject        Json
-  /// SHA-256 of the subject and the estimate.
+  /// SHA-256 of the subject and what the request sent: the estimate and the evidence.
   inputsHash     String       @map("inputs_hash")
   verdict        Verdict
   rule           String?
@@ -322,6 +331,32 @@ model Decision {
   @@unique([repositoryId, idempotencyKey])
   @@unique([repositoryId, githubRunId, runAttempt])
   @@map("decision")
+}
+
+enum AttributionConfidence {
+  confirmed
+  likely
+  unknown
+}
+
+/// Which agent a run attempt is for, as the server worked it out when the run first asked, and all that shows it, so
+/// that what the run was counted for can be explained again. A run attempt has at most one.
+model RunAttribution {
+  orgId        String                @map("org_id") @db.Uuid
+  org          Org                   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repositoryId String                @map("repository_id") @db.Uuid
+  repository   Repository            @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  githubRunId  BigInt                @map("github_run_id")
+  runAttempt   Int                   @map("run_attempt")
+  /// The agent's id, or null when none can be named.
+  agent        String?
+  confidence   AttributionConfidence
+  /// The pieces of evidence, as @pushfuse/core/attribution writes them: [{kind, value, agent, strength}].
+  evidence     Json
+  createdAt    DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@id([repositoryId, githubRunId, runAttempt])
+  @@map("run_attribution")
 }
 
 enum ReservationStatus {

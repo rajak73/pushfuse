@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { type Attribution, PUSH_EVIDENCE, UNKNOWN, parseAttribution } from '@pushfuse/core/attribution';
 import type { Durations } from './estimate.ts';
 
 const HOUR = 3_600_000;
@@ -21,7 +22,12 @@ export interface PushEntry {
   /** Estimated, with the price list in `prices`. */
   usd: number;
   jobs: number;
-  /** "claude-code", "cursor" and so on, or "person". */
+  /** Which agent the push is for, and what shows it. Missing in pushes counted by pushfuse 1.3 and earlier. */
+  agent?: Attribution;
+  /**
+   * The agent's id, or "unknown", for pushfuse 1.3 and earlier, which show it in status. They wrote "claude-code",
+   * "cursor" and so on, or "person" for a shell with none of the variables they knew.
+   */
   by: string;
   /** The version of the price list `usd` was worked out with. Missing in pushes checked before there were versions. */
   prices?: string;
@@ -124,7 +130,29 @@ export class Ledger {
   }
 }
 
-export const withinHour = (e: PushEntry, now: number): boolean => e.at > now - HOUR;
+export const withinHour = (e: Pick<PushEntry, 'at'>, now: number): boolean => e.at > now - HOUR;
+
+/**
+ * Which agent a counted push is for, worked out again from the evidence it was counted with, so a line edited by
+ * hand says only what its evidence shows. Undefined for a push counted by pushfuse 1.3 or earlier, which kept none.
+ */
+export const attributionOf = (e: PushEntry): Attribution | undefined => parseAttribution(e.agent, PUSH_EVIDENCE);
+
+/** The names pushfuse 1.3 and earlier wrote in `by` for the agent the shell's variables showed, and their ids now. */
+const OLDER_NAMES: ReadonlyMap<unknown, string> = new Map([
+  ['claude-code', 'claude'],
+  ['cursor', 'cursor'],
+  ['codex', 'codex'],
+  ['gemini-cli', 'gemini'],
+  ['opencode', 'opencode'],
+  ['agent', UNKNOWN],
+]);
+
+/**
+ * The agent a push counted by pushfuse 1.3 or earlier was for, as it recorded it: an agent's id, UNKNOWN for a shell
+ * that showed an agent with no name, or undefined for one that showed none, which it wrote as "person".
+ */
+export const olderAgent = (e: PushEntry): string | undefined => OLDER_NAMES.get(e.by);
 
 /** Create the file with this content, or return false when it is already there. */
 function create(path: string, content: string): boolean {

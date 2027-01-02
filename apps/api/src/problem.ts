@@ -1,5 +1,9 @@
 import type { Problem } from '@pushfuse/core/api';
 import type { FastifyError, FastifyInstance, FastifyReply } from 'fastify';
+import { isBusy } from './db.ts';
+
+/** How soon a busy server may be asked again. */
+export const BUSY_RETRY_SECONDS = 1;
 
 /** An error a client can act on. It reaches the client as application/problem+json (RFC 9457). */
 export class HttpProblem extends Error {
@@ -20,13 +24,19 @@ export const sendProblem = (reply: FastifyReply, problem: Problem): FastifyReply
 
 /**
  * Every error leaves as a problem. One the server did not mean to throw is logged in full, and the client is told
- * only that something failed, so no stack trace, query or secret leaves the server.
+ * only that something failed, so no stack trace, query or secret leaves the server. A server too busy to start a
+ * transaction in time says so with 503, as it kept nothing and the same request can be made again.
  */
 export function useProblems(app: FastifyInstance): void {
   app.setErrorHandler((error: FastifyError, request, reply) => {
     if (error instanceof HttpProblem) return sendProblem(reply, { type: error.type, title: error.title, status: error.status, detail: error.message });
     const status = error.statusCode ?? 500;
     if (status >= 400 && status < 500) return sendProblem(reply, { type: 'about:blank', title: title(status), status, detail: error.message });
+    if (isBusy(error)) {
+      request.log.warn({ err: error }, 'no transaction in time');
+      reply.header('retry-after', String(BUSY_RETRY_SECONDS));
+      return sendProblem(reply, { type: 'about:blank', title: 'Service Unavailable', status: 503, detail: 'The server is too busy to answer now. Ask again.' });
+    }
     request.log.error({ err: error }, 'request failed');
     return sendProblem(reply, { type: 'about:blank', title: 'Internal Server Error', status: 500, detail: 'The server failed. The error was logged.' });
   });

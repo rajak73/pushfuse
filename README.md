@@ -53,7 +53,7 @@ To look at a repository without cloning it, name it: `npx github:rajak73/pushfus
 | `disarm` | Removes the hook again |
 | `status` | What this clone has pushed in the last 24 hours |
 | `reset` | Starts the count again. It refuses to run in a shell that belongs to an agent |
-| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by person, and what ran for nothing. `--csv` gives a line per job |
+| `report` | Where the minutes went, from GitHub's run history: by branch, by workflow, by who started it, by agent, and what ran for nothing. `--csv` gives a line per job |
 | `reconcile` | The run history next to GitHub's billing report, day by day, so you can see how far the two are apart |
 | `stop` | Lists everything that is queued or running, and cancels it with `--yes`, for when it is already going wrong |
 
@@ -78,36 +78,44 @@ What to do instead:
 
 Agents that work side by side in git worktrees share one budget.
 
-### How pushfuse tells an agent from a person
+### Which agent a push is for
 
-The hook checks the shell's environment for these variables (the first one set wins):
+With each push it counts, the hook records which agent the push is for and what shows it: the shell's environment, the branch name, and the addresses in the commits the push brings in, of their authors and in their `Co-authored-by:` trailers. A commit that a branch of a remote already has, such as one a merge takes from `main`, is not read again. pushfuse never guesses. When nothing shows one agent, it says `unknown`. It never names a person, and it keeps no person's name or address. [docs/agents.md](docs/agents.md) lists the agents pushfuse knows and how it decides.
 
-| Environment variable | Name |
-|---|---|
-| `CLAUDECODE` | `claude-code` |
-| `CURSOR_AGENT` | `cursor` |
-| `CODEX_THREAD_ID` | `codex` |
-| `CODEX_SANDBOX` | `codex` |
-| `CODEX_CI` | `codex` |
-| `GEMINI_CLI` | `gemini-cli` |
-| `OPENCODE` | `opencode` |
-| `PUSHFUSE_AGENT` | `agent` |
+`pushfuse status` shows each answer with its evidence:
 
-To mark any other coding tool as an agent, set `PUSHFUSE_AGENT=1` in the environment it runs commands in, for example:
-
-```sh
-PUSHFUSE_AGENT=1 my-agent
+```
+Who pushed, and what shows it:
+  3 pushes  claude, likely: the shell has CLAUDECODE set and a commit is co-authored by noreply@anthropic.com.
+  1 push    unknown: nothing points to an agent.
 ```
 
-When an agent is detected, three things change:
+How the hook treats a push depends only on the shell, because only the shell tells who will read what pushfuse prints. These variables mark a shell as an agent's:
 
-- `only-agents: true` applies — pushes from a shell without any of these variables skip the hook check.
+| Environment variable | Agent |
+|---|---|
+| `CLAUDECODE` | `claude` |
+| `CURSOR_AGENT` | `cursor` |
+| `CODEX_THREAD_ID`, `CODEX_SANDBOX`, `CODEX_CI` | `codex` |
+| `GEMINI_CLI` | `gemini` |
+| `OPENCODE` | `opencode` |
+| `PUSHFUSE_AGENT` | the name it is set to |
+
+To mark any other coding tool as an agent, set `PUSHFUSE_AGENT` in the environment it runs commands in, to the agent's name, or to `1` when it has none. Give it the name of an agent, never a person's:
+
+```sh
+PUSHFUSE_AGENT=nightly-fixer my-agent
+```
+
+Any of these set to `0`, `false`, `no` or `off` counts as not set. `PUSHFUSE_AGENT=0` does not clear the others.
+
+In an agent's shell, three things change:
+
+- `only-agents: true` applies — pushes from any other shell skip the hook check.
 - `pushfuse reset` refuses to run (exit 2) and tells the agent to ask the person in charge.
 - The blown-fuse message tells the agent to stop and ask the person it works for, instead of telling the user to run `pushfuse reset`.
 
-Each counted push also records who made it, the agent's name or `person`, and `pushfuse status` lists them for each branch over the last 24 hours.
-
-This is only a hint read from the environment, not a security check. The GitHub Action does not use it — it counts every workflow run.
+All of this is only a hint, not a security check: an agent can clear a variable or choose another branch name. The GitHub Action does not read the shell — it counts every workflow run.
 
 ### The action catches what the hook can't
 
@@ -167,6 +175,8 @@ Before it gives up, the action tries a request once more after a server error or
 | `reason` | `within-limits`, `over-limit`, `override`, `budget-warning`, `rate-limited`, `forbidden`, `unavailable`, `incomplete` or `settings`. `budget-warning` is a [server budget](#one-budget-for-the-whole-account) that only warns |
 | `blown` | `true` when a limit was passed and not lifted |
 | `partial` | `true` when the history was not counted in full, or the server could not be asked |
+| `agent` | Which agent the run is for, such as `copilot` or `dependabot[bot]`, or `unknown`. The summary says what shows it: see [docs/agents.md](docs/agents.md) |
+| `agent-confidence` | `confirmed` when the account that started the run or this attempt is the agent's, `likely` when only the pull request, the commits or the branch show it, otherwise `unknown` |
 
 #### The override label
 
@@ -184,7 +194,7 @@ A branch can change its own workflow files, and with them the inputs it passes t
 
 #### One budget for the whole account
 
-The limits above count one repository. With `server-url`, the action also asks a [PushFuse server](apps/api/README.md), which keeps budgets across every repository of an account: dollars, pushes or both in a calendar hour, day or month, for the account, for a repository, or for each of its branches. The job has to be able to prove which run it is, so it needs `id-token: write`:
+The limits above count one repository. With `server-url`, the action also asks a [PushFuse server](apps/api/README.md), which keeps budgets across every repository of an account: dollars, pushes or both in a calendar hour, day or month, for the account, for a repository, for each of its branches, or for an agent such as Claude or Copilot. The job has to be able to prove which run it is, so it needs `id-token: write`:
 
 ```yaml
     permissions:
@@ -209,6 +219,7 @@ The limits above count one repository. With `server-url`, the action also asks a
   | The server failed or did not answer, twice, or its answer does not fit the API | `unavailable` | warn | warn | block |
 
   GitHub gives no token to a pull request from a fork, and may give none to Dependabot's. Their authors can't change that, so it counts as `unavailable`.
+- **The server is told which agent the run is for.** It takes the accounts and the branch from GitHub. From the action it takes only what the event shows of the pull request's author and the commits, and only pieces that point to an agent, never a person's name or address. [How the agent is found](docs/agents.md). An agent budget counts the runs of its agent, and the summary shows its row as `Agent claude today`.
 - **Without `server-url` nothing changes.** The action sends nothing to anyone but GitHub.
 
 ## Limits
@@ -250,7 +261,7 @@ Estimated and measured dollars are list prices before the minutes your plan incl
 pushfuse report --csv > jobs.csv
 ```
 
-This prints a line for each job that GitHub billed, for the same `--days` and `--repo` as the report, and its `minutes` and `usd` columns add up to the report's totals. The columns are `started_at`, `repository`, `workflow`, `workflow_path`, `run_id`, `run_attempt`, `event`, `branch`, `head_repository`, `actor`, `job`, `runner`, `minutes`, `usd`, `outdated_minutes` and `outdated_usd` (what ran after a newer push had replaced the run), `source` and `prices`.
+This prints a line for each job that GitHub billed, for the same `--days` and `--repo` as the report, and its `minutes` and `usd` columns add up to the report's totals. The columns are `started_at`, `repository`, `workflow`, `workflow_path`, `run_id`, `run_attempt`, `event`, `branch`, `head_repository`, `actor`, `job`, `runner`, `minutes`, `usd`, `outdated_minutes` and `outdated_usd` (what ran after a newer push had replaced the run), `source`, `prices`, and last `agent`, `agent_confidence` and `agent_evidence`: which agent the run is for, how sure that is, and what shows it, as in `copilot, confirmed: the run was started by Copilot.` The agent comes from the accounts that started the run and this attempt, the branch, and the address and trailers of the run's commit, as [docs/agents.md](docs/agents.md) explains.
 
 A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front, so that a spreadsheet shows it as text and never runs it as a formula. As in the report, the dollars of a public repository show what a private one would pay.
 

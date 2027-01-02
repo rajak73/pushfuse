@@ -4,7 +4,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { releasePath } from '@pushfuse/core/api';
 import type { FastifyInstance } from 'fastify';
 import { type Db, createDb } from '../src/db.ts';
-import { budget, decision, setup } from './asking.ts';
+import { drain } from '../src/webhooks/worker.ts';
+import { budget, decision, setup, untilAnswered } from './asking.ts';
+import { deliver, workflowJobEvent, workflowRunEvent } from './github.ts';
 import { type RunClaims, runToken } from './oidc.ts';
 
 const PARALLEL = 50;
@@ -13,8 +15,8 @@ const sha = (i: number): string => i.toString(16).padStart(40, '0');
 const runs = (make: (i: number) => RunClaims): RunClaims[] => Array.from({ length: PARALLEL }, (_, i) => make(i));
 const count = <T>(items: T[], pick: (item: T) => boolean): number => items.filter(pick).length;
 
-const release = async (app: FastifyInstance, run: RunClaims, id: string) =>
-  app.inject({ method: 'POST', url: releasePath(id), headers: { authorization: `Bearer ${await runToken(run)}` } });
+const release = (app: FastifyInstance, run: RunClaims, id: string) =>
+  untilAnswered(async () => app.inject({ method: 'POST', url: releasePath(id), headers: { authorization: `Bearer ${await runToken(run)}` } }));
 
 /**
  * In every window, a push counts once while a run of it still holds the window, and not at all once none does:
@@ -164,4 +166,62 @@ test('a run that asks while another run of its push gives the push back finds th
   assert.equal((await released).statusCode, 200);
   assert.equal((await asked).verdict, 'allow');
   assert.deepEqual(await assertPushesAgree(db), [1, 1]);
+});
+
+test('a run that finishes while its decision is still being made is settled at what it holds', async (t) => {
+  const { app, db, url } = await setup(t);
+  await twoBudgets(db);
+  // Another push makes the windows, so that they can be held. The run's job finishes before the run does.
+  await decision(app, ci(1));
+  assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id: 9001, runId: ci(0).runId }))).statusCode, 202);
+  await drain(db);
+  const blocker = createDb(url);
+  t.after(() => blocker.$disconnect());
+
+  // Hold every window, so that the decision waits in the first one while the run's completed webhook is applied.
+  const [asked, drained] = await blocker.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM budget_window FOR UPDATE`;
+      const asking = decision(app, ci(0));
+      await untilWaiting(db, 1);
+      assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id: ci(0).runId, headSha: sha(0) }))).statusCode, 202);
+      const draining = drain(db);
+      await untilWaiting(db, 2);
+      return [asking, draining] as const;
+    },
+    { timeout: 15_000 },
+  );
+  assert.equal((await asked).verdict, 'allow');
+  await drained;
+  assert.equal(await db.webhookDelivery.count({ where: { status: { not: 'done' } } }), 0);
+  const held = await db.reservation.findMany({ where: { githubRunId: BigInt(ci(0).runId!) }, select: { status: true, usdMicros: true } });
+  assert.deepEqual(held, [{ status: 'committed', usdMicros: 24_000n }]);
+  const windows = await db.budgetWindow.findMany({ orderBy: { budgetId: 'asc' }, select: { usedUsdMicros: true } });
+  assert.deepEqual(windows, [{ usedUsdMicros: 24_000n }, { usedUsdMicros: 24_000n }]);
+});
+
+test(`${PARALLEL} decisions at once for several agents pass no agent's limit, and give their windows back`, async (t) => {
+  const { app, db } = await setup(t);
+  const each = await budget(db, { scope: 'agent', repository: undefined, period: 'hour', limitPushes: 5 });
+  const claude = [{ kind: 'co-author' as const, value: 'noreply@anthropic.com' }];
+  // Copilot's runs, Claude's, and runs that point to both, which count for claude, copilot and unknown at once.
+  const kinds = [
+    { claims: { actor: 'Copilot' }, evidence: [], agents: ['copilot'] },
+    { claims: {}, evidence: claude, agents: ['claude'] },
+    { claims: { branch: 'copilot/fix' }, evidence: claude, agents: ['claude', 'copilot', 'unknown'] },
+  ];
+  const asked = runs((i) => ({ runId: 100 + i, sha: sha(i), ...kinds[i % 3]!.claims })).map((run, i) => ({ run, ...kinds[i % 3]! }));
+  const answers = await Promise.all(asked.map(({ run, evidence }) => decision(app, run, { evidence })));
+
+  const allowed = asked.filter((_, i) => answers[i]!.verdict === 'allow');
+  const windows = await db.budgetWindow.findMany({ where: { budgetId: each.id } });
+  const pushes = (agent: string): number => windows.find((w) => w.agent === agent)?.pushes ?? 0;
+  // Enough runs of Claude and of Copilot alone ask to fill their windows, whichever get in first.
+  assert.deepEqual([pushes('claude'), pushes('copilot')], [5, 5]);
+  assert.ok(pushes('unknown') <= 5);
+  for (const agent of ['claude', 'copilot', 'unknown']) assert.equal(pushes(agent), count(allowed, (a) => a.agents.includes(agent)), agent);
+  await assertPushesAgree(db);
+
+  await Promise.all(answers.flatMap((a, i) => (a.reservation ? [release(app, asked[i]!.run, a.reservation.id)] : [])));
+  assert.ok((await assertPushesAgree(db)).every((n) => n === 0));
 });

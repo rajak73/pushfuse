@@ -55,11 +55,11 @@ interface Step {
   summary: string;
 }
 
-/** Run the action as one step of `run`, a push to main in acme/app. */
-function step(t: TestContext, env: NodeJS.ProcessEnv, run: RunClaims): Promise<Step> {
+/** Run the action as one step of `run`, a push to main in acme/app, with more of the event if given. */
+function step(t: TestContext, env: NodeJS.ProcessEnv, run: RunClaims, event: object = {}): Promise<Step> {
   const dir = mkdtempSync(join(tmpdir(), 'pushfuse-action-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, 'event.json'), JSON.stringify({ repository: { private: true, default_branch: 'main' } }));
+  writeFileSync(join(dir, 'event.json'), JSON.stringify({ repository: { private: true, default_branch: 'main' }, ...event }));
   writeFileSync(join(dir, 'summary'), '');
   writeFileSync(join(dir, 'output'), '');
   const stepEnv = {
@@ -89,26 +89,34 @@ function step(t: TestContext, env: NodeJS.ProcessEnv, run: RunClaims): Promise<S
   });
 }
 
-test('the built action holds a push on the server, gets the same answer in every job, and is stopped at the limit', async (t) => {
+/** This server, listening, with the App installed on acme, and the environment of a job of `run()` that asks it. */
+async function served(t: TestContext, run: () => RunClaims) {
   // The server checks tokens for its own origin, which is known once it listens.
   let verify: TokenVerifier = () => Promise.reject(new Error('not listening yet'));
   const { app, db } = await testApp(t, { tokens: (token) => verify(token) });
   await installed(app, db);
-  await budget(db, { limitPushes: 1 });
   const serverUrl = await app.listen({ host: '127.0.0.1', port: 0 });
   verify = githubActionsTokens({ audience: serverUrl, keys: testKeys });
-
-  let run: RunClaims = { runId: 7001 };
   const env = {
     GITHUB_API_URL: await fakeGitHub(t),
-    ACTIONS_ID_TOKEN_REQUEST_URL: `${await fakeTokenEndpoint(t, () => run)}/token?api-version=2.0`,
+    ACTIONS_ID_TOKEN_REQUEST_URL: `${await fakeTokenEndpoint(t, run)}/token?api-version=2.0`,
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: REQUEST_TOKEN,
     'INPUT_SERVER-URL': serverUrl,
   };
+  return { db, env };
+}
+
+/** A commit Claude Code made as the person. */
+const CLAUDE_COMMIT = { message: 'Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>', author: { name: 'Sam Example', email: 'sam@example.com' } };
+
+test('the built action holds a push on the server, gets the same answer in every job, and is stopped at the limit', async (t) => {
+  let run: RunClaims = { runId: 7001 };
+  const { db, env } = await served(t, () => run);
+  await budget(db, { limitPushes: 1 });
 
   const first = await step(t, env, run);
   assert.equal(first.code, 0, first.out);
-  assert.deepEqual(first.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits' });
+  assert.deepEqual(first.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(first.summary, /\| This repository today \| 1 push \| 1 push \| stops the build \|/);
 
   // Another job of the same run asks again and is answered the same, holding nothing more.
@@ -117,11 +125,17 @@ test('the built action holds a push on the server, gets the same answer in every
   assert.equal(await db.decision.count(), 1);
   assert.equal(await db.reservation.count(), 1);
 
-  // The next push passes the limit of one push a day.
+  // The next push, of a commit Claude Code made as the person, passes the limit of one push a day. The server is sent
+  // what the commits show, and keeps which agent the run is for.
   run = { runId: 7002, sha: 'f'.repeat(40) };
-  const next = await step(t, env, run);
+  const next = await step(t, env, run, { commits: [CLAUDE_COMMIT], head_commit: CLAUDE_COMMIT });
   assert.equal(next.code, 1, next.out);
-  assert.deepEqual(next.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit' });
+  assert.deepEqual(next.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit', agent: 'claude', 'agent-confidence': 'likely' });
+  const kept = await db.runAttribution.findFirstOrThrow({ where: { githubRunId: 7002n } });
+  assert.deepEqual([kept.agent, kept.confidence, kept.evidence], ['claude', 'likely', [{ kind: 'co-author', value: 'noreply@anthropic.com', agent: 'claude', strength: 'likely' }]]);
+  // The server counts it as the action does, so the summary says it once.
+  assert.match(next.summary, /\*\*Agent:\*\* claude, likely: a commit is co-authored by noreply@anthropic\.com\./);
+  assert.doesNotMatch(next.summary, /as the server counts it/);
   assert.match(next.out, /::error title=Fuse blown::The PushFuse server stopped this run\. This push would pass the daily budget of acme\/app: 1 of 1 pushes are used\./);
   assert.equal(await db.reservation.count(), 1);
 
@@ -131,4 +145,29 @@ test('the built action holds a push on the server, gets the same answer in every
   const alone = await step(t, withoutServer, { runId: 7003, sha: 'e'.repeat(40) });
   assert.equal(alone.code, 0, alone.out);
   assert.equal(await db.decision.count(), 2);
+});
+
+test("the built action is stopped by the budget of the agent its commits show, and shows that budget's row", async (t) => {
+  let run: RunClaims = { runId: 7101, sha: 'a'.repeat(40) };
+  const { db, env } = await served(t, () => run);
+  await budget(db, { scope: 'agent', agent: 'claude', repository: undefined, limitPushes: 1 });
+  const pushed = (commit: object) => ({ commits: [commit], head_commit: commit });
+
+  const first = await step(t, env, run, pushed(CLAUDE_COMMIT));
+  assert.equal(first.code, 0, first.out);
+  assert.match(first.summary, /\| Agent claude today \| 1 push \| 1 push \| stops the build \|/);
+
+  run = { runId: 7102, sha: 'b'.repeat(40) };
+  const stopped = await step(t, env, run, pushed(CLAUDE_COMMIT));
+  assert.equal(stopped.code, 1, stopped.out);
+  assert.match(
+    stopped.out,
+    /::error title=Fuse blown::The PushFuse server stopped this run\. This push would pass the daily budget of agent claude in acme: 1 of 1 pushes are used\. Agent: claude, likely: a commit is co-authored by noreply@anthropic\.com\./,
+  );
+
+  // A person's own push counts in no agent budget.
+  run = { runId: 7103, sha: 'c'.repeat(40) };
+  const own = await step(t, env, run, pushed({ ...CLAUDE_COMMIT, message: 'Fix' }));
+  assert.equal(own.code, 0, own.out);
+  assert.doesNotMatch(own.summary, /Agent claude/);
 });

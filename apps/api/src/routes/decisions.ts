@@ -2,7 +2,7 @@ import { ContractError, DECISIONS_PATH, type DecisionRequest, parseDecisionReque
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Services } from '../app.ts';
 import { KeysUnavailableError, type RunIdentity, TokenError, type TokenVerifier } from '../auth/oidc.ts';
-import { decide } from '../budgets/decide.ts';
+import { answerFor, decide } from '../budgets/decide.ts';
 import { release } from '../budgets/settle.ts';
 import { HttpProblem } from '../problem.ts';
 import { askerFor } from '../tenants.ts';
@@ -70,9 +70,9 @@ export async function decisions(app: FastifyInstance, { db, tokens, now }: Servi
     }
     const body = decisionRequest(request.body);
     const asker = await askerFor(db, run);
-    const { response, replayed } = await decide(db, asker, { key, estimateUsdMicros: body.estimateUsdMicros, now: now() });
+    const { response, replayed } = await decide(db, asker, { key, estimateUsdMicros: body.estimateUsdMicros, evidence: body.evidence, now: now() });
     if (replayed) reply.header('idempotent-replayed', 'true');
-    return response;
+    return answerFor(response, body.evidence !== undefined);
   });
 
   app.post<{ Params: { id: string } }>('/v1/reservations/:id/release', async (request) => {

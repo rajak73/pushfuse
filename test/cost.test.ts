@@ -91,7 +91,7 @@ function parseCsv(text: string): string[][] {
 
 const COLUMNS = [
   'started_at', 'repository', 'workflow', 'workflow_path', 'run_id', 'run_attempt', 'event', 'branch', 'head_repository', 'actor',
-  'job', 'runner', 'minutes', 'usd', 'outdated_minutes', 'outdated_usd', 'source', 'prices',
+  'job', 'runner', 'minutes', 'usd', 'outdated_minutes', 'outdated_usd', 'source', 'prices', 'agent', 'agent_confidence', 'agent_evidence',
 ];
 
 const records = (csv: string): Record<string, string>[] => {
@@ -140,10 +140,58 @@ test('the CSV has a line per billed job, and its columns add up to the report', 
     outdated_usd: '0',
     source: 'measured',
     prices: PRICE_LIST.version,
+    agent: 'unknown',
+    agent_confidence: 'unknown',
+    agent_evidence: 'unknown: nothing points to an agent.',
   });
   assert.equal(rows[0]!.workflow, 'Build, "fast"');
   assert.equal(rows[0]!.outdated_minutes, '15');
   assert.equal(rows[2]!.run_attempt, '2');
+});
+
+test('the report and the CSV say which agent each run is for, and what shows it', async (t) => {
+  const trailer = 'Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>';
+  const runs = [
+    // The Copilot coding agent's run, started again by the person who approved it.
+    makeRun(1, 60, { actor: { login: 'Copilot' }, triggering_actor: { login: 'sam-example' }, head_branch: 'copilot/fix' }),
+    makeRun(2, 50, { actor: { login: 'sam-example' }, head_branch: 'claude/x', head_commit: { message: trailer, author: { email: '209825114+claude[bot]@users.noreply.github.com' } } }),
+    // Claude's trailer on a Codex branch: two agents, so unknown, counted apart from runs where nothing points to one.
+    makeRun(3, 40, { actor: { login: 'sam-example' }, head_branch: 'codex/y', head_commit: { message: trailer, author: null } }),
+    makeRun(4, 30, { actor: { login: 'sam-example' }, head_commit: { message: 'x', author: { email: 'sam@example.com' } } }),
+    makeRun(5, 20, { actor: { login: 'sam-example' }, head_commit: null }),
+    // A person's run, started again by an app.
+    makeRun(6, 10, { actor: { login: 'sam-example' }, triggering_actor: { login: 'rerun-bot[bot]' }, head_branch: 'main' }),
+  ];
+  const history: RunWithJobs[] = runs.map((run) => ({ run, jobs: [makeJob(Math.round((NOW - Date.parse(run.created_at)) / 60_000), 10)] }));
+  const report = buildReport(history, false, NOW);
+  assert.deepEqual(
+    report.agents.map((l) => [l.name, l.agent, l.confidence, l.runs, l.evidence.join(' ')]),
+    [
+      ['unknown', null, 'unknown', 2, ''],
+      ['copilot, confirmed', 'copilot', 'confirmed', 1, 'actor branch'],
+      ['claude, likely', 'claude', 'likely', 1, 'branch commit-author co-author'],
+      ['unknown', null, 'unknown', 1, 'branch co-author'],
+      ['rerun-bot[bot], confirmed', 'rerun-bot[bot]', 'confirmed', 1, 'triggering-actor'],
+    ],
+  );
+  const rows = records(reportCsv(jobCosts(history, false, NOW), 'me/app'));
+  assert.deepEqual(rows.map((r) => [r.run_id, r.agent, r.agent_confidence]), [
+    ['1', 'copilot', 'confirmed'],
+    ['2', 'claude', 'likely'],
+    ['3', 'unknown', 'unknown'],
+    ['4', 'unknown', 'unknown'],
+    ['5', 'unknown', 'unknown'],
+    ['6', 'rerun-bot[bot]', 'confirmed'],
+  ]);
+  assert.equal(rows[0]!.agent_evidence, 'copilot, confirmed: the run was started by Copilot. Also seen: the branch is copilot/fix.');
+  assert.equal(rows[2]!.agent_evidence, 'unknown: the evidence points to more than one agent: the branch is codex/y and a commit is co-authored by noreply@anthropic.com.');
+  // A person's login is in the actor column, as GitHub shows it, and never in the agent's.
+  for (const row of rows) assert.doesNotMatch(`${row.agent}${row.agent_evidence}`, /sam/);
+
+  const { url } = await fakeGitHub(t, routes(runs, Object.fromEntries(history.map((h) => [h.run.id, h.jobs]))));
+  const text = await cli(['report', '--repo', 'me/app'], tempDir(t), { GITHUB_API_URL: url, GITHUB_TOKEN: 't' });
+  assert.match(text.out, /By agent\n {2}unknown +2 runs +20 min +\$0\.12 +nothing points to an agent\n {2}copilot, confirmed +1 run +10 min +\$0\.06 +from actor, branch\n/);
+  assert.match(text.out, /"pushfuse report --csv" says what shows the agent of each run\./);
 });
 
 test('a CSV cell that a spreadsheet would run as a formula stays text', () => {

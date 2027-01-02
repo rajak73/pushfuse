@@ -7369,6 +7369,207 @@ var require_dist = __commonJS({
 // src/action.ts
 import { appendFileSync, readFileSync } from "node:fs";
 
+// packages/core/src/attribution.ts
+var EVIDENCE_KINDS = ["actor", "triggering-actor", "pull-request-author", "commit-author", "co-author", "branch", "environment"];
+var ACCOUNTS = ["actor", "triggering-actor"];
+var KNOWN_AGENTS = [
+  // Copilot's commits and trailers carry its login in a no-reply address, whatever name they give.
+  { id: "copilot", logins: ["Copilot"], emails: [], branchPrefixes: ["copilot/"], env: [] },
+  { id: "claude", logins: ["claude[bot]"], emails: ["noreply@anthropic.com"], branchPrefixes: ["claude/"], env: ["CLAUDECODE"] },
+  { id: "codex", logins: ["chatgpt-codex-connector[bot]"], emails: ["noreply@openai.com"], branchPrefixes: ["codex/"], env: ["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"] },
+  { id: "cursor", logins: ["cursor[bot]"], emails: ["cursoragent@cursor.com"], branchPrefixes: ["cursor/"], env: ["CURSOR_AGENT"] },
+  { id: "devin", logins: ["devin-ai-integration[bot]"], emails: [], branchPrefixes: ["devin/"], env: [] },
+  { id: "jules", logins: ["google-labs-jules[bot]"], emails: [], branchPrefixes: [], env: [] },
+  { id: "opencode", logins: ["opencode-agent[bot]"], emails: ["noreply@opencode.ai", "opencode@opencode.ai"], branchPrefixes: ["opencode/"], env: ["OPENCODE"] },
+  { id: "gemini", logins: ["gemini-code-assist[bot]"], emails: ["gemini-code-assist@google.com"], branchPrefixes: [], env: ["GEMINI_CLI"] },
+  { id: "amp", logins: [], emails: ["amp@ampcode.com"], branchPrefixes: [], env: [] },
+  { id: "aider", logins: [], emails: ["aider@aider.chat"], branchPrefixes: [], env: [] }
+];
+var AGENT_VARIABLE = "PUSHFUSE_AGENT";
+var UNKNOWN = "unknown";
+var ID = /^[a-z0-9][a-z0-9._-]{0,38}(\[bot\])?$/;
+var UNNAMED = /* @__PURE__ */ new Set(["1", "true", "yes", "on"]);
+var OFF = /* @__PURE__ */ new Set(["", "0", "false", "no", "off"]);
+var MAX_VALUE = 200;
+var MAX_EVIDENCE = 20;
+var lower = (s) => s.toLowerCase();
+var BY_LOGIN = new Map(KNOWN_AGENTS.flatMap((a) => a.logins.map((l) => [lower(l), a.id])));
+var BY_EMAIL = new Map(KNOWN_AGENTS.flatMap((a) => a.emails.map((e) => [lower(e), a.id])));
+var BY_VARIABLE = new Map(KNOWN_AGENTS.flatMap((a) => a.env.map((v) => [v, a.id])));
+var KNOWN_IDS = new Set(KNOWN_AGENTS.map((a) => a.id));
+var VARIABLES = [...BY_VARIABLE.keys(), AGENT_VARIABLE];
+var ALIASES = /* @__PURE__ */ new Map([
+  ["claude-code", "claude"],
+  ["gemini-cli", "gemini"],
+  ["agent", null],
+  ["copilot-swe-agent[bot]", "copilot"]
+]);
+function agentOfLogin(login) {
+  const l = lower(login.trim());
+  return BY_LOGIN.get(l) ?? (l.endsWith("[bot]") && ID.test(l) ? agentOfId(l) : null);
+}
+var NOREPLY = /^(?:\d+\+)?([^@+]+)@users\.noreply\.github\.com$/i;
+function agentOfAddress(email) {
+  const address = email.trim();
+  const known = BY_EMAIL.get(lower(address));
+  if (known) return known;
+  const login = NOREPLY.exec(address)?.[1];
+  return login ? agentOfLogin(login) : null;
+}
+function agentOfBranch(branch) {
+  const b = lower(branch);
+  return KNOWN_AGENTS.find((a) => a.branchPrefixes.some((p) => b.startsWith(p) && b.length > p.length))?.id ?? null;
+}
+function agentOfId(id) {
+  if (id === UNKNOWN) return null;
+  const alias = ALIASES.get(id);
+  return alias !== void 0 ? alias : BY_LOGIN.get(id) ?? id;
+}
+var agentOfName = (name) => ID.test(name) && !UNNAMED.has(name) && !OFF.has(name) ? agentOfId(name) : null;
+function agentOfVariable(value) {
+  if (value === AGENT_VARIABLE) return null;
+  const prefix = `${AGENT_VARIABLE}=`;
+  if (!value.startsWith(prefix)) return BY_VARIABLE.get(value);
+  return agentOfName(value.slice(prefix.length)) ?? void 0;
+}
+var AGENT_OF = {
+  actor: agentOfLogin,
+  "triggering-actor": agentOfLogin,
+  "pull-request-author": agentOfLogin,
+  "commit-author": agentOfAddress,
+  "co-author": agentOfAddress,
+  branch: agentOfBranch,
+  environment: agentOfVariable
+};
+var UNSAFE = /[\s\p{Cc}\p{Cf}\p{Cs}]/u;
+function clip(value) {
+  if (value.length <= MAX_VALUE) return value;
+  const end = /[\uD800-\uDBFF]/.test(value[MAX_VALUE - 2]) ? MAX_VALUE - 2 : MAX_VALUE - 1;
+  return `${value.slice(0, end)}\u2026`;
+}
+function evidenceFor(kind, raw) {
+  const trimmed = kind === "commit-author" || kind === "co-author" ? lower(raw.trim()) : raw.trim();
+  if (trimmed === "" || UNSAFE.test(trimmed)) return void 0;
+  const value = clip(trimmed);
+  const agent = AGENT_OF[kind](value);
+  if (agent === void 0 || agent === null && kind !== "environment") return void 0;
+  return { kind, value, agent, strength: ACCOUNTS.includes(kind) ? "confirmed" : "likely" };
+}
+var CO_AUTHOR = /^co-authored-by:[^<>\r\n]*<([^<>\s]+)>[ \t]*\r?$/gim;
+function variableEvidence(name, value) {
+  const given = lower(value.trim());
+  if (OFF.has(given)) return void 0;
+  if (name !== AGENT_VARIABLE) return evidenceFor("environment", name);
+  return evidenceFor("environment", agentOfName(given) === null ? name : `${name}=${given}`);
+}
+var startedTheRun = (e) => e.kind === "actor";
+var isLikely = (e) => e.strength === "likely";
+var startedThisAttempt = (e) => e.kind === "triggering-actor";
+function firstForEach(list) {
+  const first = /* @__PURE__ */ new Map();
+  for (const e of list) if (e.agent !== null && !first.has(e.agent)) first.set(e.agent, e);
+  return first;
+}
+function settle(found) {
+  const seen = /* @__PURE__ */ new Set();
+  const all = [];
+  for (const e of found) {
+    if (!e) continue;
+    const key = `${e.kind}\0${e.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    all.push(e);
+  }
+  if (all.length <= MAX_EVIDENCE) return all;
+  const kept = /* @__PURE__ */ new Set();
+  const keep = (list) => {
+    for (const e of list) if (kept.size < MAX_EVIDENCE) kept.add(e);
+  };
+  for (const group of [startedTheRun, isLikely, startedThisAttempt]) keep([...firstForEach(all.filter(group)).values()].slice(0, 2));
+  const first = firstForEach(all);
+  keep([...first].filter(([agent]) => KNOWN_IDS.has(agent)).map(([, e]) => e));
+  keep(first.values());
+  keep(all);
+  return all.filter((e) => kept.has(e));
+}
+function gather(facts) {
+  const found = [];
+  if (facts.actor) found.push(evidenceFor("actor", facts.actor));
+  if (facts.triggeringActor) found.push(evidenceFor("triggering-actor", facts.triggeringActor));
+  if (facts.pullRequestAuthor) found.push(evidenceFor("pull-request-author", facts.pullRequestAuthor));
+  if (facts.branch) found.push(evidenceFor("branch", facts.branch.replace(/^refs\/heads\//, "")));
+  for (const name of VARIABLES) {
+    const value = facts.env?.[name];
+    if (value !== void 0) found.push(variableEvidence(name, value));
+  }
+  for (const commit of facts.commits ?? []) {
+    if (commit.authorEmail) found.push(evidenceFor("commit-author", commit.authorEmail));
+    const message = commit.message ?? "";
+    const body = message.includes("\n") ? message.slice(message.indexOf("\n") + 1) : "";
+    for (const [, email] of body.matchAll(CO_AUTHOR)) found.push(evidenceFor("co-author", email));
+  }
+  return settle(found);
+}
+var agentsIn = (list) => new Set(list.flatMap((e) => e.agent === null ? [] : [e.agent]));
+function attribute(evidence) {
+  const list = [...evidence];
+  const answer = (agent, confidence) => ({ agent, confidence, evidence: list });
+  const unknown = answer(null, "unknown");
+  const named = (group) => [...agentsIn(list.filter(group))];
+  const actor = named(startedTheRun);
+  if (actor.length > 0) return actor.length === 1 ? answer(actor[0], "confirmed") : unknown;
+  const likely = named(isLikely);
+  const attempt = named(startedThisAttempt);
+  if (likely.length > 1) return unknown;
+  if (likely.length === 1) return answer(likely[0], attempt.length === 1 && attempt[0] === likely[0] ? "confirmed" : "likely");
+  return attempt.length === 1 ? answer(attempt[0], "confirmed") : unknown;
+}
+var attributeFacts = (facts) => attribute(gather(facts));
+var attributeEvidence = (found) => attribute(settle(found));
+function parseAgentId(value) {
+  const id = lower(value.trim());
+  if (!ID.test(id) || UNNAMED.has(id) || OFF.has(id)) return void 0;
+  return agentOfId(id) ?? UNKNOWN;
+}
+var PHRASE = {
+  actor: (v) => `the run was started by ${v}`,
+  "triggering-actor": (v) => `this attempt was started by ${v}`,
+  "pull-request-author": (v) => `the pull request was opened by ${v}`,
+  "commit-author": (v) => `a commit is authored by ${v}`,
+  "co-author": (v) => `a commit is co-authored by ${v}`,
+  branch: (v) => `the branch is ${v}`,
+  environment: (v) => `the shell has ${v.includes("=") ? v : `${v} set`}`
+};
+var phrase = (e) => PHRASE[e.kind](e.value);
+function phrases(list) {
+  const all = list.map(phrase);
+  return all.length < 3 ? all.join(" and ") : `${all.slice(0, -1).join(", ")}, and ${all.at(-1)}`;
+}
+var label = (a) => a.agent === null ? UNKNOWN : `${a.agent}, ${a.confidence}`;
+function describe(a) {
+  if (a.evidence.length === 0) return `${UNKNOWN}: nothing points to an agent.`;
+  if (a.agent === null) {
+    const why = agentsIn(a.evidence).size > 1 ? "the evidence points to more than one agent" : "an agent is at work, but nothing says which";
+    return `${UNKNOWN}: ${why}: ${phrases(a.evidence)}.`;
+  }
+  const decided = (e) => e.agent === a.agent && e.strength === a.confidence;
+  const rest = a.evidence.filter((e) => !decided(e));
+  const also = rest.length ? ` Also seen: ${phrases(rest)}.` : "";
+  return `${label(a)}: ${phrases(a.evidence.filter(decided))}.${also}`;
+}
+function parseAttribution(v, kinds = EVIDENCE_KINDS) {
+  if (typeof v !== "object" || v === null) return void 0;
+  const { evidence } = v;
+  if (!Array.isArray(evidence)) return void 0;
+  return attributeEvidence(evidence.map((item) => parseEvidence(item, kinds)));
+}
+function parseEvidence(v, kinds = EVIDENCE_KINDS) {
+  if (typeof v !== "object" || v === null) return void 0;
+  const { kind, value } = v;
+  if (!kinds.includes(kind) || typeof value !== "string") return void 0;
+  return evidenceFor(kind, value);
+}
+
 // packages/core/src/money.ts
 var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 var MICROS = 1e6;
@@ -7384,9 +7585,9 @@ var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 var HOSTED_DEFAULT_TIMEOUT = 360;
 var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
-  const label = labels.join(", ") || "unknown";
+  const label2 = labels.join(", ") || "unknown";
   const all = labels.map((l2) => l2.toLowerCase());
-  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
+  const base = { label: label2, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
   if (all.some((x) => x.includes("gpu"))) {
@@ -7874,9 +8075,9 @@ var hoursAgo = (ms) => {
   const hours = Math.floor(ms / HOUR2);
   return hours < 1 ? "less than an hour ago" : hours === 1 ? "an hour ago" : `${hours} hours ago`;
 };
-async function checkOverride(gh, pr, label, now = Date.now()) {
-  const name = `the "${label}" label`;
-  const wanted = label.toLowerCase();
+async function checkOverride(gh, pr, label2, now = Date.now()) {
+  const name = `the "${label2}" label`;
+  const wanted = label2.toLowerCase();
   const no = (why) => ({ granted: false, note: why });
   const unreadable = (what, e) => no(`Could not check ${what}, so ${name} does not count: ${e.message}`);
   let labels;
@@ -7900,7 +8101,7 @@ async function checkOverride(gh, pr, label, now = Date.now()) {
   const who = last.actor;
   if (!who || who.type !== "User" || last.performed_via_github_app) {
     const by = who ? `@${who.login}` : "an unknown account";
-    return no(`The "${label}" label was added by ${by} through a bot or an app, so it does not count. A person with write access has to add it.`);
+    return no(`The "${label2}" label was added by ${by} through a bot or an app, so it does not count. A person with write access has to add it.`);
   }
   const age = now - Date.parse(last.created_at);
   if (Number.isNaN(age)) return no(`GitHub does not say when ${name} was added, so it does not count.`);
@@ -7926,9 +8127,10 @@ import { setTimeout as sleep2 } from "node:timers/promises";
 var DECISIONS_PATH = "/v1/decisions";
 var audienceFor = (serverUrl) => new URL(serverUrl).origin;
 var VERDICTS = ["allow", "warn", "block", "require-approval"];
-var SCOPES = ["org", "repository", "branch"];
+var SCOPES = ["org", "repository", "branch", "agent"];
 var PERIODS = ["hour", "day", "month"];
 var ON_EXCEED = ["warn", "block"];
+var RUN_EVIDENCE = ["pull-request-author", "commit-author", "co-author"];
 var ContractError = class extends Error {
 };
 function fail(at, want) {
@@ -7940,19 +8142,22 @@ var time = (v, at) => typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v 
 var count = (v, at) => Number.isSafeInteger(v) && v >= 0 ? v : fail(at, "a whole number, 0 or more");
 var nullable = (check) => (v, at) => v === null ? null : check(v, at);
 var oneOf = (values) => (v, at) => values.includes(v) ? v : fail(at, values.map((x) => `"${x}"`).join(", ").replace(/, ([^,]*)$/, " or $1"));
+var agentId = (v, at) => typeof v === "string" && parseAgentId(v) === v ? v : fail(at, "an agent's id");
 var micros = count;
 function budgetUse(v, at) {
   const o = record(v, at);
+  const scope = oneOf(SCOPES)(o.scope, `${at}.scope`);
   return {
     id: text(o.id, `${at}.id`),
-    scope: oneOf(SCOPES)(o.scope, `${at}.scope`),
+    scope,
     period: oneOf(PERIODS)(o.period, `${at}.period`),
     onExceed: oneOf(ON_EXCEED)(o.onExceed, `${at}.onExceed`),
     windowStart: time(o.windowStart, `${at}.windowStart`),
     usedUsdMicros: micros(o.usedUsdMicros, `${at}.usedUsdMicros`),
     limitUsdMicros: nullable(micros)(o.limitUsdMicros, `${at}.limitUsdMicros`),
     pushes: count(o.pushes, `${at}.pushes`),
-    limitPushes: nullable(count)(o.limitPushes, `${at}.limitPushes`)
+    limitPushes: nullable(count)(o.limitPushes, `${at}.limitPushes`),
+    ...scope === "agent" ? { agent: agentId(o.agent, `${at}.agent`) } : {}
   };
 }
 function reservation(v, at) {
@@ -7968,7 +8173,8 @@ function parseDecisionResponse(body) {
     rule: nullable(text)(o.rule, "rule"),
     explanation: text(o.explanation, "explanation"),
     reservation: nullable(reservation)(o.reservation, "reservation"),
-    budgets: o.budgets.map((b, i) => budgetUse(b, `budgets[${i}]`))
+    budgets: o.budgets.map((b, i) => budgetUse(b, `budgets[${i}]`)),
+    ...o.attribution === void 0 ? {} : { attribution: parseAttribution(o.attribution) ?? fail("attribution", "an object with a list of evidence") }
   };
 }
 function parseProblem(body) {
@@ -7981,6 +8187,9 @@ function parseProblem(body) {
 // src/server.ts
 var SERVER_TIMEOUT_MS = 1e4;
 var RETRY_AFTER_MS = 1e3;
+var decisionRequest = (agent) => ({
+  evidence: (agent?.evidence ?? []).filter((e) => RUN_EVIDENCE.includes(e.kind)).map(({ kind, value }) => ({ kind, value }))
+});
 var LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 function badServerUrl(raw) {
   let url;
@@ -8005,10 +8214,10 @@ function failure(error) {
   const cause = error.cause;
   return typeof cause?.code === "string" ? cause.code : error.message;
 }
-async function askServer({ serverUrl, env: env2, tokenless }) {
+async function askServer({ serverUrl, env: env2, tokenless, agent }) {
   try {
     const token = await oidcToken(audienceFor(serverUrl), env2, tokenless);
-    return { answer: await decisionFor(serverUrl, token, env2) };
+    return { answer: await decisionFor(serverUrl, token, env2, JSON.stringify(decisionRequest(agent))) };
   } catch (error) {
     if (error instanceof Unanswered) return { gap: error.gap };
     return { gap: { kind: "unavailable", detail: `pushfuse could not ask the PushFuse server: ${error.message}` } };
@@ -8034,7 +8243,7 @@ async function oidcToken(audience, env2, tokenless) {
   console.log(`::add-mask::${value}`);
   return value;
 }
-async function decisionFor(serverUrl, token, env2) {
+async function decisionFor(serverUrl, token, env2, body) {
   if (!env2.GITHUB_RUN_ID) throw unanswered("unavailable", "GITHUB_RUN_ID is not set, so the PushFuse server could not be asked");
   const url = new URL(`${serverUrl.replace(/\/+$/, "")}${DECISIONS_PATH}`);
   const headers = {
@@ -8048,7 +8257,7 @@ async function decisionFor(serverUrl, token, env2) {
     const last = attempt === 2;
     let res;
     try {
-      res = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+      res = await fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
     } catch (error) {
       if (last) throw unanswered("unavailable", `The PushFuse server did not answer: ${failure(error)}`);
       await sleep2(RETRY_AFTER_MS);
@@ -8087,7 +8296,12 @@ function serverDecision({ verdict, explanation }) {
   if (verdict === "warn") return { verdict, code: "budget-warning", message: explanation };
   return { verdict, code: "within-limits", message: explanation };
 }
+var markdown = (s) => s.replace(/[\\`*_[\]<>|~]/g, "\\$&");
 var SCOPES2 = { org: "The account", repository: "This repository", branch: "This branch" };
+function scopeOf(b) {
+  if (b.scope !== "agent") return SCOPES2[b.scope];
+  return b.agent === UNKNOWN ? "Unknown agents" : `Agent ${markdown(b.agent)}`;
+}
 var PERIODS2 = { hour: "this hour", day: "today", month: "this month" };
 var pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
 function amounts(b, dollars, count2) {
@@ -8100,7 +8314,7 @@ function serverTable(budgets) {
   const rows = ["| PushFuse budget, in UTC | Used or held | Limit | When over |", "|---|---:|---:|---|"];
   for (const b of budgets) {
     const limit = amounts(b, b.limitUsdMicros ?? 0, b.limitPushes ?? 0);
-    rows.push(`| ${SCOPES2[b.scope]} ${PERIODS2[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === "block" ? "stops the build" : "warns"} |`);
+    rows.push(`| ${scopeOf(b)} ${PERIODS2[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === "block" ? "stops the build" : "warns"} |`);
   }
   return rows.join("\n");
 }
@@ -8175,13 +8389,24 @@ async function runsDefaultWorkflows(gh, defaultBranch, pr) {
   }
 }
 var definedOnly = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== void 0));
-async function settle(gh, config, wanted, defaultBranch, pr) {
+async function settle2(gh, config, wanted, defaultBranch, pr) {
   const guarded = { limits: config.limits, maxJobRequests: DEFAULT_JOB_REQUESTS, failurePolicy: DEFAULT_FAILURE_POLICY, overrideLabel: DEFAULT_LABEL };
   const asked = { ...wanted, limits: { ...config.limits, ...definedOnly(wanted.limits) } };
   const safe = tightest(asked, guarded);
   const looser = changed(asked, safe);
   if (looser.length === 0 || await runsDefaultWorkflows(gh, defaultBranch, pr)) return { settings: asked, notUsed: [] };
   return { settings: safe, notUsed: looser };
+}
+function runAgent(event) {
+  const pr = event.pull_request;
+  const commits = [...event.commits ?? [], ...event.head_commit ? [event.head_commit] : []];
+  return attributeFacts({
+    actor: env.GITHUB_ACTOR,
+    triggeringActor: env.GITHUB_TRIGGERING_ACTOR,
+    pullRequestAuthor: pr?.user?.login,
+    branch: pr ? pr.head.ref : env.GITHUB_REF_TYPE === "branch" ? env.GITHUB_REF_NAME : void 0,
+    commits: commits.map((c) => ({ authorEmail: c.author?.email, message: c.message }))
+  });
 }
 var showsDollars = (result, publicRepo) => !publicRepo || result.usage.repoUsd > 0;
 function table(result, publicRepo) {
@@ -8207,45 +8432,50 @@ function title({ verdict, code }) {
   if (verdict === "block") return "Stopped: pushfuse could not check";
   return verdict === "warn" ? "Fuse not fully checked" : "Fuse holds";
 }
-function annotation({ verdict, code, message }, label) {
+function annotation({ verdict, code, message }, label2) {
   const text2 = escape(message);
   if (code === "settings") return `::error title=pushfuse settings::${text2}`;
   if (code === "over-limit") return `::error title=Fuse blown::${text2}`;
   if (verdict === "block") return `::error title=pushfuse could not check::${text2}`;
   if (code === "budget-warning") return `::warning title=pushfuse budget::${text2}`;
   if (verdict === "warn") return `::warning title=pushfuse could not check::${text2}`;
-  if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
+  if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label2}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
   return "Fuse holds.";
 }
-function serverPart(server, decision) {
+function serverPart(server, decision, agent) {
   if ("gap" in server) {
     const { detail } = server.gap;
     return decision.message.startsWith(detail) ? [] : [`It could not be asked. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`];
   }
-  const { explanation, budgets } = server.answer;
+  const { explanation, budgets, attribution } = server.answer;
   const parts = decision.message.includes(explanation) ? [] : [explanation];
+  if (attribution && (!agent || describe(attribution) !== describe(agent))) parts.push(`**Agent, as the server counts it:** ${markdown(describe(attribution))}`);
   if (budgets.length) parts.push(serverTable(budgets));
   return parts;
 }
-function report(decision, result, publicRepo, notes, label, server) {
+function report(decision, result, publicRepo, notes, label2, server, agent) {
   const { verdict, code, message } = decision;
   const parts = [`### ${title(decision)}`];
   if (code !== "within-limits") parts.push(message);
+  if (agent) parts.push(`**Agent:** ${markdown(describe(agent))}`);
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote("measured"));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
-  const said = server ? serverPart(server, decision) : [];
+  const said = server ? serverPart(server, decision, agent) : [];
   if (said.length) parts.push("#### PushFuse server", ...said);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join("\n\n")}
 `);
   const partial = !result || !!result.partial || server !== void 0 && "gap" in server;
+  const agentOutputs = `agent=${agent?.agent ?? UNKNOWN}
+agent-confidence=${agent?.confidence ?? "unknown"}
+`;
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === "over-limit"}
 partial=${partial}
 decision=${verdict}
 reason=${code}
-`);
-  console.log(annotation(decision, label));
+${agentOutputs}`);
+  console.log(annotation(decision, label2));
   if (verdict === "block" || verdict === "require-approval") process.exitCode = 1;
 }
 function failureGap(error) {
@@ -8258,14 +8488,16 @@ async function main() {
   const wanted = readInputs();
   const serverUrl = readServerUrl();
   let policy = stricter(wanted.failurePolicy, DEFAULT_FAILURE_POLICY);
-  let label = wanted.overrideLabel === "" ? "" : DEFAULT_LABEL;
+  let label2 = wanted.overrideLabel === "" ? "" : DEFAULT_LABEL;
   let publicRepo = false;
   let tokenless = false;
   let result;
   let decision;
+  let agent;
   const notes = [];
   try {
     const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+    agent = runAgent(event);
     const pr = event.pull_request;
     const defaultBranch = event.repository?.default_branch;
     publicRepo = event.repository?.private === false;
@@ -8274,14 +8506,14 @@ async function main() {
     tokenless = !!pr && env.GITHUB_EVENT_NAME !== "pull_request_target" && pr.head.repo?.full_name !== slug || env.GITHUB_ACTOR === "dependabot[bot]";
     const file = await gh.file(CONFIG_FILE);
     const config = file === void 0 ? DEFAULTS : parseConfig(file);
-    const { settings, notUsed } = await settle(gh, config, wanted, defaultBranch, !!pr);
+    const { settings, notUsed } = await settle2(gh, config, wanted, defaultBranch, !!pr);
     if (notUsed.length) {
       const note = `This run does not use the default branch's workflows, so inputs may only tighten what it sets. Not used: ${notUsed.join(", ")}.`;
       console.log(`::notice title=pushfuse::${escape(note)}`);
       notes.push(note);
     }
     policy = settings.failurePolicy;
-    label = settings.overrideLabel;
+    label2 = settings.overrideLabel;
     result = await gate(gh, {
       branch: pr?.head.ref ?? env.GITHUB_REF_NAME,
       // The fork of a pull request can be gone. Its runs then have no repository either, so match those.
@@ -8297,7 +8529,7 @@ async function main() {
     if (result.guessed.length) {
       notes.push(`Priced as a guess: ${result.guessed.join(", ")}. GitHub's price list does not have these labels, so they cost what the smallest paid runner does, in public repositories too.`);
     }
-    decision = decide({ ...result, canOverride: !!pr && !!label }, policy);
+    decision = decide({ ...result, canOverride: !!pr && !!label2 }, policy);
     if (result.lifted && decision.code !== "override") notes.push(`The branch limits were lifted: ${result.override?.note}`);
   } catch (e) {
     if (e instanceof ConfigError) throw e;
@@ -8305,10 +8537,10 @@ async function main() {
   }
   let server;
   if (serverUrl && (decision.verdict === "allow" || decision.verdict === "warn")) {
-    server = await askServer({ serverUrl, env, tokenless });
+    server = await askServer({ serverUrl, env, tokenless, agent });
     decision = stricterDecision(decision, "answer" in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
   }
-  report(decision, result, publicRepo, notes, label, server);
+  report(decision, result, publicRepo, notes, label2, server, agent);
 }
 try {
   await main();

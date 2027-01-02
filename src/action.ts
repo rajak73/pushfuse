@@ -1,4 +1,5 @@
 import { appendFileSync, readFileSync } from 'node:fs';
+import { type Attribution, UNKNOWN, attributeFacts, describe } from '@pushfuse/core/attribution';
 import { usd } from '@pushfuse/core/money';
 import { sourceNote } from '@pushfuse/core/sources';
 import { CONFIG_FILE, type Config, ConfigError, DEFAULTS, parseConfig } from './config.ts';
@@ -6,12 +7,20 @@ import { DEFAULT_FAILURE_POLICY, type Decision, FAILURE_POLICIES, type FailurePo
 import { DEFAULT_JOB_REQUESTS, type Gap, type GateResult, gate } from './gate.ts';
 import { GitHub, GitHubError } from './github.ts';
 import { OVERRIDE_HOURS, checkOverride } from './override.ts';
-import { type ServerAnswer, askServer, badServerUrl, serverDecision, serverTable } from './server.ts';
+import { type ServerAnswer, askServer, badServerUrl, markdown, serverDecision, serverTable } from './server.ts';
+
+interface EventCommit {
+  message?: string;
+  author?: { email?: string } | null;
+}
 
 interface Event {
   number?: number;
   repository?: { private?: boolean; default_branch?: string };
-  pull_request?: { number: number; head: { sha: string; ref: string; repo: { full_name: string } | null } };
+  pull_request?: { number: number; user?: { login: string } | null; head: { sha: string; ref: string; repo: { full_name: string } | null } };
+  /** A push's commits, at most 20 of them, and the newest. */
+  commits?: EventCommit[];
+  head_commit?: EventCommit | null;
 }
 
 /** What one check uses. Every field but the label can come from an input of the same name. */
@@ -135,6 +144,22 @@ async function settle(gh: GitHub, config: Config, wanted: Inputs, defaultBranch:
   return { settings: safe, notUsed: looser };
 }
 
+/**
+ * Which agent this run is for, from what GitHub tells the job: who started the run and this attempt, who opened the
+ * pull request, the branch, and the commits of a push. The runner's environment is not an agent's shell, so it is not read.
+ */
+function runAgent(event: Event): Attribution {
+  const pr = event.pull_request;
+  const commits = [...(event.commits ?? []), ...(event.head_commit ? [event.head_commit] : [])];
+  return attributeFacts({
+    actor: env.GITHUB_ACTOR,
+    triggeringActor: env.GITHUB_TRIGGERING_ACTOR,
+    pullRequestAuthor: pr?.user?.login,
+    branch: pr ? pr.head.ref : env.GITHUB_REF_TYPE === 'branch' ? env.GITHUB_REF_NAME : undefined,
+    commits: commits.map((c) => ({ authorEmail: c.author?.email, message: c.message })),
+  });
+}
+
 /** Standard runners are free in public repositories, but larger and unknown ones are not. */
 const showsDollars = (result: GateResult, publicRepo: boolean): boolean => !publicRepo || result.usage.repoUsd > 0;
 
@@ -175,33 +200,37 @@ function annotation({ verdict, code, message }: Decision, label: string): string
   return 'Fuse holds.';
 }
 
-/** What the server said and counted, less what the decision above already says. */
-function serverPart(server: ServerAnswer, decision: Decision): string[] {
+/** What the server said and counted, less what the decision and the agent above already say. */
+function serverPart(server: ServerAnswer, decision: Decision, agent: Attribution | undefined): string[] {
   if ('gap' in server) {
     const { detail } = server.gap;
     return decision.message.startsWith(detail) ? [] : [`It could not be asked. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`];
   }
-  const { explanation, budgets } = server.answer;
+  const { explanation, budgets, attribution } = server.answer;
   const parts = decision.message.includes(explanation) ? [] : [explanation];
+  // The server reads the accounts from GitHub itself, so on a re-run it can know less than the job does.
+  if (attribution && (!agent || describe(attribution) !== describe(agent))) parts.push(`**Agent, as the server counts it:** ${markdown(describe(attribution))}`);
   if (budgets.length) parts.push(serverTable(budgets));
   return parts;
 }
 
 /** Write the summary, the outputs and the log line, and fail the step when the build must stop. */
-function report(decision: Decision, result: GateResult | undefined, publicRepo: boolean, notes: string[], label: string, server?: ServerAnswer): void {
+function report(decision: Decision, result: GateResult | undefined, publicRepo: boolean, notes: string[], label: string, server?: ServerAnswer, agent?: Attribution): void {
   const { verdict, code, message } = decision;
   const parts = [`### ${title(decision)}`];
   if (code !== 'within-limits') parts.push(message);
+  if (agent) parts.push(`**Agent:** ${markdown(describe(agent))}`);
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote('measured'));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
-  const said = server ? serverPart(server, decision) : [];
+  const said = server ? serverPart(server, decision, agent) : [];
   if (said.length) parts.push('#### PushFuse server', ...said);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join('\n\n')}\n`);
   // blown and partial come first, as they always have.
   const partial = !result || !!result.partial || (server !== undefined && 'gap' in server);
-  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === 'over-limit'}\npartial=${partial}\ndecision=${verdict}\nreason=${code}\n`);
+  const agentOutputs = `agent=${agent?.agent ?? UNKNOWN}\nagent-confidence=${agent?.confidence ?? 'unknown'}\n`;
+  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === 'over-limit'}\npartial=${partial}\ndecision=${verdict}\nreason=${code}\n${agentOutputs}`);
   console.log(annotation(decision, label));
   if (verdict === 'block' || verdict === 'require-approval') process.exitCode = 1;
 }
@@ -224,9 +253,11 @@ async function main(): Promise<void> {
   let tokenless = false;
   let result: GateResult | undefined;
   let decision: Decision;
+  let agent: Attribution | undefined;
   const notes: string[] = [];
   try {
     const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, 'utf8')) as Event;
+    agent = runAgent(event);
     const pr = event.pull_request;
     const defaultBranch = event.repository?.default_branch;
     publicRepo = event.repository?.private === false;
@@ -272,10 +303,10 @@ async function main(): Promise<void> {
   // A run that stops here holds nothing on the server. One that may go on asks it, and the stricter answer counts.
   let server: ServerAnswer | undefined;
   if (serverUrl && (decision.verdict === 'allow' || decision.verdict === 'warn')) {
-    server = await askServer({ serverUrl, env, tokenless });
+    server = await askServer({ serverUrl, env, tokenless, agent });
     decision = stricterDecision(decision, 'answer' in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
   }
-  report(decision, result, publicRepo, notes, label, server);
+  report(decision, result, publicRepo, notes, label, server, agent);
 }
 
 try {

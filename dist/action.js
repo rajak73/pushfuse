@@ -7369,6 +7369,188 @@ var require_dist = __commonJS({
 // src/action.ts
 import { appendFileSync, readFileSync } from "node:fs";
 
+// packages/core/src/attribution.ts
+var ACCOUNTS = ["actor", "triggering-actor"];
+var KNOWN_AGENTS = [
+  // Copilot's commits and trailers carry its login in a no-reply address, whatever name they give.
+  { id: "copilot", logins: ["Copilot"], emails: [], branchPrefixes: ["copilot/"], env: [] },
+  { id: "claude", logins: ["claude[bot]"], emails: ["noreply@anthropic.com"], branchPrefixes: ["claude/"], env: ["CLAUDECODE"] },
+  { id: "codex", logins: ["chatgpt-codex-connector[bot]"], emails: ["noreply@openai.com"], branchPrefixes: ["codex/"], env: ["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"] },
+  { id: "cursor", logins: ["cursor[bot]"], emails: ["cursoragent@cursor.com"], branchPrefixes: ["cursor/"], env: ["CURSOR_AGENT"] },
+  { id: "devin", logins: ["devin-ai-integration[bot]"], emails: [], branchPrefixes: ["devin/"], env: [] },
+  { id: "jules", logins: ["google-labs-jules[bot]"], emails: [], branchPrefixes: [], env: [] },
+  { id: "opencode", logins: ["opencode-agent[bot]"], emails: ["noreply@opencode.ai", "opencode@opencode.ai"], branchPrefixes: ["opencode/"], env: ["OPENCODE"] },
+  { id: "gemini", logins: ["gemini-code-assist[bot]"], emails: ["gemini-code-assist@google.com"], branchPrefixes: [], env: ["GEMINI_CLI"] },
+  { id: "amp", logins: [], emails: ["amp@ampcode.com"], branchPrefixes: [], env: [] },
+  { id: "aider", logins: [], emails: ["aider@aider.chat"], branchPrefixes: [], env: [] }
+];
+var AGENT_VARIABLE = "PUSHFUSE_AGENT";
+var UNKNOWN = "unknown";
+var ID = /^[a-z0-9][a-z0-9._-]{0,38}(\[bot\])?$/;
+var UNNAMED = /* @__PURE__ */ new Set(["1", "true", "yes", "on"]);
+var OFF = /* @__PURE__ */ new Set(["", "0", "false", "no", "off"]);
+var MAX_VALUE = 200;
+var MAX_EVIDENCE = 20;
+var lower = (s) => s.toLowerCase();
+var BY_LOGIN = new Map(KNOWN_AGENTS.flatMap((a) => a.logins.map((l) => [lower(l), a.id])));
+var BY_EMAIL = new Map(KNOWN_AGENTS.flatMap((a) => a.emails.map((e) => [lower(e), a.id])));
+var BY_VARIABLE = new Map(KNOWN_AGENTS.flatMap((a) => a.env.map((v) => [v, a.id])));
+var KNOWN_IDS = new Set(KNOWN_AGENTS.map((a) => a.id));
+var VARIABLES = [...BY_VARIABLE.keys(), AGENT_VARIABLE];
+var ALIASES = /* @__PURE__ */ new Map([
+  ["claude-code", "claude"],
+  ["gemini-cli", "gemini"],
+  ["agent", null],
+  ["copilot-swe-agent[bot]", "copilot"]
+]);
+function agentOfLogin(login) {
+  const l = lower(login.trim());
+  return BY_LOGIN.get(l) ?? (l.endsWith("[bot]") && ID.test(l) ? agentOfId(l) : null);
+}
+var NOREPLY = /^(?:\d+\+)?([^@+]+)@users\.noreply\.github\.com$/i;
+function agentOfAddress(email) {
+  const address = email.trim();
+  const known = BY_EMAIL.get(lower(address));
+  if (known) return known;
+  const login = NOREPLY.exec(address)?.[1];
+  return login ? agentOfLogin(login) : null;
+}
+function agentOfBranch(branch) {
+  const b = lower(branch);
+  return KNOWN_AGENTS.find((a) => a.branchPrefixes.some((p) => b.startsWith(p) && b.length > p.length))?.id ?? null;
+}
+function agentOfId(id) {
+  if (id === UNKNOWN) return null;
+  const alias = ALIASES.get(id);
+  return alias !== void 0 ? alias : BY_LOGIN.get(id) ?? id;
+}
+var agentOfName = (name) => ID.test(name) && !UNNAMED.has(name) && !OFF.has(name) ? agentOfId(name) : null;
+function agentOfVariable(value) {
+  if (value === AGENT_VARIABLE) return null;
+  const prefix = `${AGENT_VARIABLE}=`;
+  if (!value.startsWith(prefix)) return BY_VARIABLE.get(value);
+  return agentOfName(value.slice(prefix.length)) ?? void 0;
+}
+var AGENT_OF = {
+  actor: agentOfLogin,
+  "triggering-actor": agentOfLogin,
+  "pull-request-author": agentOfLogin,
+  "commit-author": agentOfAddress,
+  "co-author": agentOfAddress,
+  branch: agentOfBranch,
+  environment: agentOfVariable
+};
+var UNSAFE = /[\s\p{Cc}\p{Cf}\p{Cs}]/u;
+function clip(value) {
+  if (value.length <= MAX_VALUE) return value;
+  const end = /[\uD800-\uDBFF]/.test(value[MAX_VALUE - 2]) ? MAX_VALUE - 2 : MAX_VALUE - 1;
+  return `${value.slice(0, end)}\u2026`;
+}
+function evidenceFor(kind, raw) {
+  const trimmed = kind === "commit-author" || kind === "co-author" ? lower(raw.trim()) : raw.trim();
+  if (trimmed === "" || UNSAFE.test(trimmed)) return void 0;
+  const value = clip(trimmed);
+  const agent = AGENT_OF[kind](value);
+  if (agent === void 0 || agent === null && kind !== "environment") return void 0;
+  return { kind, value, agent, strength: ACCOUNTS.includes(kind) ? "confirmed" : "likely" };
+}
+var CO_AUTHOR = /^co-authored-by:[^<>\r\n]*<([^<>\s]+)>[ \t]*\r?$/gim;
+function variableEvidence(name, value) {
+  const given = lower(value.trim());
+  if (OFF.has(given)) return void 0;
+  if (name !== AGENT_VARIABLE) return evidenceFor("environment", name);
+  return evidenceFor("environment", agentOfName(given) === null ? name : `${name}=${given}`);
+}
+var startedTheRun = (e) => e.kind === "actor";
+var isLikely = (e) => e.strength === "likely";
+var startedThisAttempt = (e) => e.kind === "triggering-actor";
+function firstForEach(list) {
+  const first = /* @__PURE__ */ new Map();
+  for (const e of list) if (e.agent !== null && !first.has(e.agent)) first.set(e.agent, e);
+  return first;
+}
+function settle(found) {
+  const seen = /* @__PURE__ */ new Set();
+  const all = [];
+  for (const e of found) {
+    if (!e) continue;
+    const key = `${e.kind}\0${e.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    all.push(e);
+  }
+  if (all.length <= MAX_EVIDENCE) return all;
+  const kept = /* @__PURE__ */ new Set();
+  const keep = (list) => {
+    for (const e of list) if (kept.size < MAX_EVIDENCE) kept.add(e);
+  };
+  for (const group of [startedTheRun, isLikely, startedThisAttempt]) keep([...firstForEach(all.filter(group)).values()].slice(0, 2));
+  const first = firstForEach(all);
+  keep([...first].filter(([agent]) => KNOWN_IDS.has(agent)).map(([, e]) => e));
+  keep(first.values());
+  keep(all);
+  return all.filter((e) => kept.has(e));
+}
+function gather(facts) {
+  const found = [];
+  if (facts.actor) found.push(evidenceFor("actor", facts.actor));
+  if (facts.triggeringActor) found.push(evidenceFor("triggering-actor", facts.triggeringActor));
+  if (facts.pullRequestAuthor) found.push(evidenceFor("pull-request-author", facts.pullRequestAuthor));
+  if (facts.branch) found.push(evidenceFor("branch", facts.branch.replace(/^refs\/heads\//, "")));
+  for (const name of VARIABLES) {
+    const value = facts.env?.[name];
+    if (value !== void 0) found.push(variableEvidence(name, value));
+  }
+  for (const commit of facts.commits ?? []) {
+    if (commit.authorEmail) found.push(evidenceFor("commit-author", commit.authorEmail));
+    const message = commit.message ?? "";
+    const body = message.includes("\n") ? message.slice(message.indexOf("\n") + 1) : "";
+    for (const [, email] of body.matchAll(CO_AUTHOR)) found.push(evidenceFor("co-author", email));
+  }
+  return settle(found);
+}
+var agentsIn = (list) => new Set(list.flatMap((e) => e.agent === null ? [] : [e.agent]));
+function attribute(evidence) {
+  const list = [...evidence];
+  const answer = (agent, confidence) => ({ agent, confidence, evidence: list });
+  const unknown = answer(null, "unknown");
+  const named = (group) => [...agentsIn(list.filter(group))];
+  const actor = named(startedTheRun);
+  if (actor.length > 0) return actor.length === 1 ? answer(actor[0], "confirmed") : unknown;
+  const likely = named(isLikely);
+  const attempt = named(startedThisAttempt);
+  if (likely.length > 1) return unknown;
+  if (likely.length === 1) return answer(likely[0], attempt.length === 1 && attempt[0] === likely[0] ? "confirmed" : "likely");
+  return attempt.length === 1 ? answer(attempt[0], "confirmed") : unknown;
+}
+var attributeFacts = (facts) => attribute(gather(facts));
+var PHRASE = {
+  actor: (v) => `the run was started by ${v}`,
+  "triggering-actor": (v) => `this attempt was started by ${v}`,
+  "pull-request-author": (v) => `the pull request was opened by ${v}`,
+  "commit-author": (v) => `a commit is authored by ${v}`,
+  "co-author": (v) => `a commit is co-authored by ${v}`,
+  branch: (v) => `the branch is ${v}`,
+  environment: (v) => `the shell has ${v.includes("=") ? v : `${v} set`}`
+};
+var phrase = (e) => PHRASE[e.kind](e.value);
+function phrases(list) {
+  const all = list.map(phrase);
+  return all.length < 3 ? all.join(" and ") : `${all.slice(0, -1).join(", ")}, and ${all.at(-1)}`;
+}
+var label = (a) => a.agent === null ? UNKNOWN : `${a.agent}, ${a.confidence}`;
+function describe(a) {
+  if (a.evidence.length === 0) return `${UNKNOWN}: nothing points to an agent.`;
+  if (a.agent === null) {
+    const why = agentsIn(a.evidence).size > 1 ? "the evidence points to more than one agent" : "an agent is at work, but nothing says which";
+    return `${UNKNOWN}: ${why}: ${phrases(a.evidence)}.`;
+  }
+  const decided = (e) => e.agent === a.agent && e.strength === a.confidence;
+  const rest = a.evidence.filter((e) => !decided(e));
+  const also = rest.length ? ` Also seen: ${phrases(rest)}.` : "";
+  return `${label(a)}: ${phrases(a.evidence.filter(decided))}.${also}`;
+}
+
 // packages/core/src/money.ts
 var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 var MICROS = 1e6;
@@ -7767,28 +7949,6 @@ function passedLimit(u, limits) {
   }
   return void 0;
 }
-
-// packages/core/src/attribution.ts
-var KNOWN_AGENTS = [
-  // Copilot's commits and trailers carry its login in a no-reply address, whatever name they give.
-  { id: "copilot", logins: ["Copilot"], emails: [], branchPrefixes: ["copilot/"], env: [] },
-  { id: "claude", logins: ["claude[bot]"], emails: ["noreply@anthropic.com"], branchPrefixes: ["claude/"], env: ["CLAUDECODE"] },
-  { id: "codex", logins: ["chatgpt-codex-connector[bot]"], emails: ["noreply@openai.com"], branchPrefixes: ["codex/"], env: ["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"] },
-  { id: "cursor", logins: ["cursor[bot]"], emails: ["cursoragent@cursor.com"], branchPrefixes: ["cursor/"], env: ["CURSOR_AGENT"] },
-  { id: "devin", logins: ["devin-ai-integration[bot]"], emails: [], branchPrefixes: ["devin/"], env: [] },
-  { id: "jules", logins: ["google-labs-jules[bot]"], emails: [], branchPrefixes: [], env: [] },
-  { id: "opencode", logins: ["opencode-agent[bot]"], emails: ["noreply@opencode.ai", "opencode@opencode.ai"], branchPrefixes: ["opencode/"], env: ["OPENCODE"] },
-  { id: "gemini", logins: ["gemini-code-assist[bot]"], emails: ["gemini-code-assist@google.com"], branchPrefixes: [], env: ["GEMINI_CLI"] },
-  { id: "amp", logins: [], emails: ["amp@ampcode.com"], branchPrefixes: [], env: [] },
-  { id: "aider", logins: [], emails: ["aider@aider.chat"], branchPrefixes: [], env: [] }
-];
-var AGENT_VARIABLE = "PUSHFUSE_AGENT";
-var lower = (s) => s.toLowerCase();
-var BY_LOGIN = new Map(KNOWN_AGENTS.flatMap((a) => a.logins.map((l) => [lower(l), a.id])));
-var BY_EMAIL = new Map(KNOWN_AGENTS.flatMap((a) => a.emails.map((e) => [lower(e), a.id])));
-var BY_VARIABLE = new Map(KNOWN_AGENTS.flatMap((a) => a.env.map((v) => [v, a.id])));
-var KNOWN_IDS = new Set(KNOWN_AGENTS.map((a) => a.id));
-var VARIABLES = [...BY_VARIABLE.keys(), AGENT_VARIABLE];
 
 // src/report.ts
 var branchKey = (r) => `${r.head_repository?.full_name ?? ""}:${r.head_branch ?? ""}`;
@@ -8197,7 +8357,7 @@ async function runsDefaultWorkflows(gh, defaultBranch, pr) {
   }
 }
 var definedOnly = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== void 0));
-async function settle(gh, config, wanted, defaultBranch, pr) {
+async function settle2(gh, config, wanted, defaultBranch, pr) {
   const guarded = { limits: config.limits, maxJobRequests: DEFAULT_JOB_REQUESTS, failurePolicy: DEFAULT_FAILURE_POLICY, overrideLabel: DEFAULT_LABEL };
   const asked = { ...wanted, limits: { ...config.limits, ...definedOnly(wanted.limits) } };
   const safe = tightest(asked, guarded);
@@ -8205,6 +8365,18 @@ async function settle(gh, config, wanted, defaultBranch, pr) {
   if (looser.length === 0 || await runsDefaultWorkflows(gh, defaultBranch, pr)) return { settings: asked, notUsed: [] };
   return { settings: safe, notUsed: looser };
 }
+function runAgent(event) {
+  const pr = event.pull_request;
+  const commits = [...event.commits ?? [], ...event.head_commit ? [event.head_commit] : []];
+  return attributeFacts({
+    actor: env.GITHUB_ACTOR,
+    triggeringActor: env.GITHUB_TRIGGERING_ACTOR,
+    pullRequestAuthor: pr?.user?.login,
+    branch: pr ? pr.head.ref : env.GITHUB_REF_TYPE === "branch" ? env.GITHUB_REF_NAME : void 0,
+    commits: commits.map((c) => ({ authorEmail: c.author?.email, message: c.message }))
+  });
+}
+var markdown = (s) => s.replace(/[\\`*_[\]<>|~]/g, "\\$&");
 var showsDollars = (result, publicRepo) => !publicRepo || result.usage.repoUsd > 0;
 function table(result, publicRepo) {
   const { usage, limits } = result;
@@ -8249,10 +8421,11 @@ function serverPart(server, decision) {
   if (budgets.length) parts.push(serverTable(budgets));
   return parts;
 }
-function report(decision, result, publicRepo, notes, label2, server) {
+function report(decision, result, publicRepo, notes, label2, server, agent) {
   const { verdict, code, message } = decision;
   const parts = [`### ${title(decision)}`];
   if (code !== "within-limits") parts.push(message);
+  if (agent) parts.push(`**Agent:** ${markdown(describe(agent))}`);
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote("measured"));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
@@ -8262,11 +8435,14 @@ function report(decision, result, publicRepo, notes, label2, server) {
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join("\n\n")}
 `);
   const partial = !result || !!result.partial || server !== void 0 && "gap" in server;
+  const agentOutputs = `agent=${agent?.agent ?? UNKNOWN}
+agent-confidence=${agent?.confidence ?? "unknown"}
+`;
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === "over-limit"}
 partial=${partial}
 decision=${verdict}
 reason=${code}
-`);
+${agentOutputs}`);
   console.log(annotation(decision, label2));
   if (verdict === "block" || verdict === "require-approval") process.exitCode = 1;
 }
@@ -8285,9 +8461,11 @@ async function main() {
   let tokenless = false;
   let result;
   let decision;
+  let agent;
   const notes = [];
   try {
     const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+    agent = runAgent(event);
     const pr = event.pull_request;
     const defaultBranch = event.repository?.default_branch;
     publicRepo = event.repository?.private === false;
@@ -8296,7 +8474,7 @@ async function main() {
     tokenless = !!pr && env.GITHUB_EVENT_NAME !== "pull_request_target" && pr.head.repo?.full_name !== slug || env.GITHUB_ACTOR === "dependabot[bot]";
     const file = await gh.file(CONFIG_FILE);
     const config = file === void 0 ? DEFAULTS : parseConfig(file);
-    const { settings, notUsed } = await settle(gh, config, wanted, defaultBranch, !!pr);
+    const { settings, notUsed } = await settle2(gh, config, wanted, defaultBranch, !!pr);
     if (notUsed.length) {
       const note = `This run does not use the default branch's workflows, so inputs may only tighten what it sets. Not used: ${notUsed.join(", ")}.`;
       console.log(`::notice title=pushfuse::${escape(note)}`);
@@ -8330,7 +8508,7 @@ async function main() {
     server = await askServer({ serverUrl, env, tokenless });
     decision = stricterDecision(decision, "answer" in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
   }
-  report(decision, result, publicRepo, notes, label2, server);
+  report(decision, result, publicRepo, notes, label2, server, agent);
 }
 try {
   await main();

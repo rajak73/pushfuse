@@ -27,7 +27,7 @@ test('a used-up rate limit stops the build until it resets, where it used to let
   for (const status of [403, 429]) {
     const r = await runAction(t, () => ({ ...EXHAUSTED, status }));
     assert.equal(r.code, 1, r.out);
-    assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'block', reason: 'rate-limited' });
+    assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'block', reason: 'rate-limited', agent: 'unknown', 'agent-confidence': 'unknown' });
     assert.match(r.out, new RegExp(`::error title=pushfuse could not check::GitHub answered ${status} .*rate limit for this token is used up until ${AT_RESET}`));
     assert.match(r.summary, new RegExp(`Re-run this job after ${AT_RESET}`));
     // A primary limit is not tried again, and nothing is asked after it.
@@ -140,7 +140,7 @@ test('an incomplete history is never taken as under budget: a warning under auto
 test('max-job-requests 0 checks only pushes, as asked, and does not call that a gap', async (t) => {
   const r = await runAction(t, routes(RECENT, {}), { 'max-job-requests': '0', 'failure-policy': 'closed' });
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'allow', reason: 'within-limits' });
+  assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'allow', reason: 'within-limits', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.equal(jobCalls(r.calls).length, 0);
   assert.match(r.summary, /max-job-requests is 0, so no jobs were read/);
 });
@@ -244,7 +244,7 @@ test('the override label counts only when a person with write access added it in
       continue;
     }
     assert.equal(r.code, 1, name);
-    assert.deepEqual(r.outputs, { blown: 'true', partial: 'true', decision: 'require-approval', reason: 'over-limit' }, name);
+    assert.deepEqual(r.outputs, { blown: 'true', partial: 'true', decision: 'require-approval', reason: 'over-limit', agent: 'unknown', 'agent-confidence': 'unknown' }, name);
     assert.match(r.out, refused, name);
   }
 });
@@ -358,4 +358,33 @@ test('the pull request of a deleted fork is not counted as the base repository\'
   assert.match(held.summary, /in an hour \| 2 \|/);
   const blown = await runAction(t, routes(runs, {}), { 'pushes-per-hour': '1', 'override-label': '' }, gone);
   assert.equal(blown.code, 1);
+});
+
+test('says which agent the run is for, and what shows it, in the summary and the outputs', async (t) => {
+  const agentOf = (r: { outputs: Record<string, string> }) => [r.outputs.agent, r.outputs['agent-confidence']];
+  // A run of the Copilot coding agent, approved by the person who asked for it.
+  const copilotPr = { pull_request: { ...PR.pull_request, user: { login: 'Copilot' }, head: { ...PR.pull_request.head, ref: 'copilot/fix' } } };
+  const copilot = await runAction(t, routes(RECENT, {}), {}, copilotPr, { GITHUB_ACTOR: 'Copilot', GITHUB_TRIGGERING_ACTOR: 'sam-example' });
+  assert.equal(copilot.code, 0, copilot.out);
+  assert.deepEqual(agentOf(copilot), ['copilot', 'confirmed']);
+  assert.match(copilot.summary, /\*\*Agent:\*\* copilot, confirmed: the run was started by Copilot\. Also seen: the pull request was opened by Copilot and the branch is copilot\/fix\.\n/);
+
+  // A push from Claude Code on a laptop, made as the person: only a commit shows it, and not always the newest.
+  const author = { name: 'Sam Example', email: 'sam@example.com' };
+  const commits = [{ message: 'Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>', author }, { message: 'Tidy', author }];
+  const push = await runAction(t, routes(RECENT, {}), {}, { commits, head_commit: commits[1] }, { GITHUB_ACTOR: 'sam-example', GITHUB_REF_TYPE: 'branch' });
+  assert.deepEqual(agentOf(push), ['claude', 'likely']);
+  assert.match(push.summary, /\*\*Agent:\*\* claude, likely: a commit is co-authored by noreply@anthropic\.com\.\n/);
+  assert.doesNotMatch(push.summary, /sam/i);
+
+  // A person's run, started again by an app.
+  const rerun = await runAction(t, routes(RECENT, {}), {}, {}, { GITHUB_ACTOR: 'sam-example', GITHUB_TRIGGERING_ACTOR: 'rerun-bot[bot]' });
+  assert.deepEqual(agentOf(rerun), ['rerun-bot[bot]', 'confirmed']);
+
+  // A branch name is shown as it is, and a tag is no branch.
+  const odd = await runAction(t, routes(RECENT, {}), {}, {}, { GITHUB_REF_TYPE: 'branch', GITHUB_REF_NAME: 'claude/a_b*c' });
+  assert.match(odd.summary, /\*\*Agent:\*\* claude, likely: the branch is claude\/a\\_b\\\*c\.\n/);
+  const tag = await runAction(t, routes(RECENT, {}), {}, {}, { GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: 'copilot/v1' });
+  assert.deepEqual(agentOf(tag), ['unknown', 'unknown']);
+  assert.match(tag.summary, /\*\*Agent:\*\* unknown: nothing points to an agent\.\n/);
 });

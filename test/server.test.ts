@@ -90,7 +90,7 @@ test('without server-url the action sends nothing anywhere but GitHub', async (t
   const fake = await fakeServer(t, () => ({ body: answer() }));
   const r = await runAction(t, routes(RECENT, {}), {}, {}, tokenEnv(fake.url));
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(r.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits' });
+  assert.deepEqual(r.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.deepEqual(fake.seen, []);
   assert.doesNotMatch(r.summary + r.out, /PushFuse server|add-mask/);
 });
@@ -98,7 +98,7 @@ test('without server-url the action sends nothing anywhere but GitHub', async (t
 test('a run asks once, with a token made for that server alone and one key per run attempt', async (t) => {
   const r = await withServer(t, always({ body: answer() }));
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(r.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits' });
+  assert.deepEqual(r.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits', agent: 'unknown', 'agent-confidence': 'unknown' });
 
   const [token, asked, ...more] = r.seen;
   assert.deepEqual(more, []);
@@ -133,7 +133,7 @@ test('a run the server stops is stopped, and the summary says why once', async (
   const explanation = 'This run would pass the daily budget of me/app: $0.90 of $1.00 is used or held, and the run needs $0.24.';
   const r = await withServer(t, always({ body: answer({ verdict: 'block', rule: 'budget:9a41c0de-0000-4000-8000-000000000003', explanation, reservation: null }) }));
   assert.equal(r.code, 1, r.out);
-  assert.deepEqual(r.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit' });
+  assert.deepEqual(r.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(r.out, /::error title=Fuse blown::The PushFuse server stopped this run\. This run would pass the daily budget of me\/app/);
   assert.match(r.summary, /^### Fuse blown$/m);
   assert.equal(occurrences(r.summary, explanation), 1);
@@ -144,7 +144,7 @@ test('a budget that only warns lets the build go on, and says so', async (t) => 
   const explanation = 'This run passes the monthly budget of me, which only warns: $200.40 of $200.00 with this run.';
   const r = await withServer(t, always({ body: answer({ verdict: 'warn', rule: 'budget:9a41c0de-0000-4000-8000-000000000004', explanation }) }));
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(r.outputs, { blown: 'false', partial: 'false', decision: 'warn', reason: 'budget-warning' });
+  assert.deepEqual(r.outputs, { blown: 'false', partial: 'false', decision: 'warn', reason: 'budget-warning', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(r.out, /::warning title=pushfuse budget::This run passes the monthly budget of me, which only warns/);
   assert.match(r.summary, /^### Over a budget that warns$/m);
 });
@@ -159,13 +159,13 @@ test('a run the action stops itself asks nothing, and one it lets through with a
   const failing: Route = (url) => (url.pathname === '/repos/me/app/actions/runs' ? { status: 502, body: { message: 'Bad Gateway' } } : undefined);
   const r = await withServer(t, always({ body: answer({ verdict: 'block', explanation: 'This push would pass the hourly budget of me/app: 20 of 20 pushes are used.' }) }), { github: routes(RECENT, {}, failing) });
   assert.equal(r.code, 1, r.out);
-  assert.deepEqual(r.outputs, { blown: 'true', partial: 'true', decision: 'block', reason: 'over-limit' });
+  assert.deepEqual(r.outputs, { blown: 'true', partial: 'true', decision: 'block', reason: 'over-limit', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.equal(r.asked.length, 1);
 
   // A server that lets the run through does not take the action's warning away.
   const allowed = await withServer(t, always({ body: answer() }), { github: routes(RECENT, {}, failing) });
   assert.equal(allowed.code, 0, allowed.out);
-  assert.deepEqual(allowed.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable' });
+  assert.deepEqual(allowed.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(allowed.summary, /#### PushFuse server\n\nEvery budget holds/);
 });
 
@@ -178,7 +178,7 @@ test('a server that fails is asked once more with the same key, and then the fai
 
   const down = await withServer(t, always(problem(500, 'The server failed.')));
   assert.equal(down.code, 0, down.out);
-  assert.deepEqual(down.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable' });
+  assert.deepEqual(down.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.equal(down.asked.length, 2);
   assert.match(down.out, /::warning title=pushfuse could not check::The PushFuse server answered 500: The server failed\. With failure-policy auto, the build goes on/);
 
@@ -195,7 +195,7 @@ test('a server that cannot be reached is tried twice, and counts as an outage', 
 
   const r = await withServer(t, always({ body: answer() }), { serverUrl: `http://127.0.0.1:${port}` });
   assert.equal(r.code, 0, r.out);
-  assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable' });
+  assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(r.out, /The PushFuse server did not answer: ECONNREFUSED/);
   // The token was made for the server that was named, not for the one that answered it.
   assert.equal(r.seen[0]!.query.get('audience'), `http://127.0.0.1:${port}`);
@@ -256,7 +256,7 @@ test('a token endpoint that cannot be used is an outage, and the step still repo
   for (const url of ['not a url', 'http://127.0.0.1:1/token']) {
     const r = await withServer(t, always({ body: answer() }), { env: { ...RUN, ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token-secret' } });
     assert.equal(r.code, 0, r.out);
-    assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable' });
+    assert.deepEqual(r.outputs, { blown: 'false', partial: 'true', decision: 'warn', reason: 'unavailable', agent: 'unknown', 'agent-confidence': 'unknown' });
     assert.deepEqual(r.asked, []);
   }
 });

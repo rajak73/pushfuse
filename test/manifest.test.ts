@@ -25,5 +25,5 @@ test('action.yml parses, and declares every input the action reads and no other'
   for (const [name, spec] of [...Object.entries(manifest.inputs), ...Object.entries(manifest.outputs)]) {
     assert.equal(typeof spec.description, 'string', `${name} has a description`);
   }
-  assert.deepEqual(Object.keys(manifest.outputs), ['blown', 'partial', 'decision', 'reason']);
+  assert.deepEqual(Object.keys(manifest.outputs), ['blown', 'partial', 'decision', 'reason', 'agent', 'agent-confidence']);
 });

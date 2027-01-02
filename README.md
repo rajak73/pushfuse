@@ -175,6 +175,8 @@ Before it gives up, the action tries a request once more after a server error or
 | `reason` | `within-limits`, `over-limit`, `override`, `budget-warning`, `rate-limited`, `forbidden`, `unavailable`, `incomplete` or `settings`. `budget-warning` is a [server budget](#one-budget-for-the-whole-account) that only warns |
 | `blown` | `true` when a limit was passed and not lifted |
 | `partial` | `true` when the history was not counted in full, or the server could not be asked |
+| `agent` | Which agent the run is for, such as `copilot` or `dependabot[bot]`, or `unknown`. The summary says what shows it: see [docs/agents.md](docs/agents.md) |
+| `agent-confidence` | `confirmed` when the account that started the run or this attempt is the agent's, `likely` when only the pull request, the commits or the branch show it, otherwise `unknown` |
 
 #### The override label
 

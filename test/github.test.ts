@@ -8,13 +8,13 @@ test('the action holds under the limits and blows over them', async (t) => {
   const jobs = { 1: [makeJob(1, 1)], 2: [makeJob(90, 9.5)], 3: [makeJob(100, 50)] };
   const ok = await runAction(t, routes(runs, jobs));
   assert.equal(ok.code, 0, ok.out);
-  assert.equal(ok.output, 'blown=false\npartial=false\ndecision=allow\nreason=within-limits\n');
+  assert.equal(ok.output, 'blown=false\npartial=false\ndecision=allow\nreason=within-limits\nagent=unknown\nagent-confidence=unknown\n');
   assert.match(ok.summary, /This branch in 24 hours \| \$0\.07 \| \$20\.00/);
   assert.match(ok.summary, /repository in 24 hours \| \$0\.37/);
 
   const blown = await runAction(t, routes(runs, jobs), { 'usd-per-branch-per-day': '0.05' });
   assert.equal(blown.code, 1);
-  assert.equal(blown.output, 'blown=true\npartial=true\ndecision=block\nreason=over-limit\n');
+  assert.equal(blown.output, 'blown=true\npartial=true\ndecision=block\nreason=over-limit\nagent=unknown\nagent-confidence=unknown\n');
   assert.match(blown.out, /::error title=Fuse blown::Stopped because this branch would reach \$0\.07/);
 });
 
@@ -123,7 +123,7 @@ test('a limit reached on the first page stops before a failing second page', asy
   assert.match(unknown.out, /could not check::GitHub answered 500/);
   assert.match(unknown.summary, /counted 0 of 1 runs in full/i);
   assert.match(unknown.summary, /This branch in 24 hours \| \$0\.60/);
-  assert.equal(unknown.output, 'blown=false\npartial=true\ndecision=warn\nreason=unavailable\n');
+  assert.equal(unknown.output, 'blown=false\npartial=true\ndecision=warn\nreason=unavailable\nagent=unknown\nagent-confidence=unknown\n');
 });
 
 test('the last available request can finish an exact page without probing for another', async (t) => {
@@ -189,7 +189,7 @@ test('the action lets the build go on when GitHub does not answer', async (t) =>
   const r = await runAction(t, () => ({ status: 500, body: {} }));
   assert.equal(r.code, 0);
   assert.match(r.out, /::warning title=pushfuse could not check::GitHub answered 500/);
-  assert.equal(r.output, 'blown=false\npartial=true\ndecision=warn\nreason=unavailable\n');
+  assert.equal(r.output, 'blown=false\npartial=true\ndecision=warn\nreason=unavailable\nagent=unknown\nagent-confidence=unknown\n');
 });
 
 test('the action fails on a setting it cannot read, because a silent limit is no limit', async (t) => {

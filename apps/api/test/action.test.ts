@@ -108,7 +108,7 @@ test('the built action holds a push on the server, gets the same answer in every
 
   const first = await step(t, env, run);
   assert.equal(first.code, 0, first.out);
-  assert.deepEqual(first.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits' });
+  assert.deepEqual(first.outputs, { blown: 'false', partial: 'false', decision: 'allow', reason: 'within-limits', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(first.summary, /\| This repository today \| 1 push \| 1 push \| stops the build \|/);
 
   // Another job of the same run asks again and is answered the same, holding nothing more.
@@ -121,7 +121,7 @@ test('the built action holds a push on the server, gets the same answer in every
   run = { runId: 7002, sha: 'f'.repeat(40) };
   const next = await step(t, env, run);
   assert.equal(next.code, 1, next.out);
-  assert.deepEqual(next.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit' });
+  assert.deepEqual(next.outputs, { blown: 'true', partial: 'false', decision: 'block', reason: 'over-limit', agent: 'unknown', 'agent-confidence': 'unknown' });
   assert.match(next.out, /::error title=Fuse blown::The PushFuse server stopped this run\. This push would pass the daily budget of acme\/app: 1 of 1 pushes are used\./);
   assert.equal(await db.reservation.count(), 1);
 

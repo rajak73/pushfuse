@@ -100,6 +100,7 @@ test('a run that no budget covers is allowed, holds nothing, and the answer is k
     workflow: '.github/workflows/ci.yml',
     runId: '7001',
     runAttempt: 1,
+    push: '9001:main:0123456789abcdef0123456789abcdef01234567',
   });
   assert.equal(await db.reservation.count(), 0);
 });
@@ -197,6 +198,37 @@ test('pushes count once for every workflow and re-run they start', async (t) => 
   assert.equal((await db.budgetWindow.findFirstOrThrow()).pushes, 2);
 });
 
+test('a push counts once across its push and pull request runs, though their tokens name other commits', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { period: 'hour', limitPushes: 2 });
+  const verdict = async (run: RunClaims) => (await decision(app, run)).verdict;
+  const head = 'a'.repeat(40);
+  // What GitHub's tokens say: a pull_request run is for the merge commit GitHub makes, a pull_request_target run for
+  // the latest commit of the default branch. Their workflow_run webhooks name the head commit that was pushed.
+  const merge = 'b'.repeat(40);
+  const main = 'c'.repeat(40);
+  for (const [id, event] of [
+    [102, 'pull_request'],
+    [103, 'pull_request_target'],
+  ] as const) {
+    const run = workflowRunEvent({ id, event, branch: 'feature', headSha: head, status: 'in_progress', conclusion: null });
+    assert.equal((await deliver(app, 'workflow_run', run)).statusCode, 202);
+  }
+  await drain(db);
+
+  assert.equal(await verdict({ runId: 101, branch: 'feature', sha: head }), 'allow');
+  assert.equal(await verdict({ runId: 102, event: 'pull_request', headRef: 'feature', sha: merge }), 'allow');
+  assert.equal(await verdict({ runId: 103, event: 'pull_request_target', headRef: 'feature', sha: main }), 'allow');
+  assert.equal((await db.budgetWindow.findFirstOrThrow()).pushes, 1);
+
+  // Until its webhook is in, a pull request run counts as a push of its own: too often, never not at all. Two
+  // pull_request_target runs share the default branch's commit, so they are told apart by their run.
+  assert.equal(await verdict({ runId: 104, event: 'pull_request_target', headRef: 'feature', sha: main }), 'allow');
+  assert.equal(await verdict({ runId: 105, event: 'pull_request_target', headRef: 'feature', sha: main }), 'block');
+  assert.equal(await verdict({ runId: 104, attempt: 2, event: 'pull_request_target', headRef: 'feature', sha: main }), 'allow');
+  assert.equal((await db.budgetWindow.findFirstOrThrow()).pushes, 2);
+});
+
 test('a budget that only warns lets the run go on and says so', async (t) => {
   const { app, db } = await setup(t);
   const org = await budget(db, { scope: 'org', repository: undefined, onExceed: 'warn', limitUsd: 0.5 });
@@ -241,12 +273,22 @@ test('a branch budget counts each branch on its own, and not the default branch'
     assert.equal(main.verdict, 'allow');
     assert.deepEqual(main.budgets, []);
   }
+  // One from a fork counts on the fork's branch, even one called main, which is not the default branch here.
+  const fork = workflowRunEvent({ id: 8, event: 'pull_request_target', branch: 'main', headSha: 'e'.repeat(40), headRepository: 'alice/app', status: 'in_progress', conclusion: null });
+  assert.equal((await deliver(app, 'workflow_run', fork)).statusCode, 202);
+  await drain(db);
+  const forked = await decision(app, { runId: 8, event: 'pull_request_target', headRef: 'main', sha: 'f'.repeat(40) });
+  assert.equal(forked.verdict, 'allow');
+  assert.equal(forked.budgets.length, 1);
+  assert.equal(await verdict({ runId: 9, event: 'pull_request', headRef: 'main', sha: '9'.repeat(40) }), 'allow');
   const windows = await db.budgetWindow.findMany({ where: { budgetId: perBranch.id }, orderBy: { branch: 'asc' } });
   assert.deepEqual(
     windows.map((w) => [w.branch, w.pushes]),
     [
+      ['alice/app:main', 1],
       ['feature-a', 1],
       ['feature-b', 1],
+      ['main', 1],
     ],
   );
 });

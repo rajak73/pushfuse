@@ -300,7 +300,8 @@ model Decision {
   idempotencyKey String       @map("idempotency_key")
   githubRunId    BigInt       @map("github_run_id")
   runAttempt     Int          @map("run_attempt")
-  /// The run as the OIDC token described it: repository, ref, branch, commit, event, actor and workflow.
+  /// The run as the OIDC token described it: repository, ref, branch, commit, event, actor and workflow, and the
+  /// push it counted as.
   subject        Json
   /// SHA-256 of the subject and the estimate.
   inputsHash     String       @map("inputs_hash")

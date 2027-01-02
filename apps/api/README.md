@@ -100,7 +100,7 @@ The token says which repository, branch, commit, event, actor and workflow the r
 In one transaction the server then:
 
 1. Holds the larger of the caller's estimate and the average measured cost of the last 20 finished runs of the same workflow, so a low estimate cannot get a run past a budget.
-2. Counts the run's push, `<repository>:<branch>:<commit>`, once in each window, so the workflows one push starts, and their re-runs, are one push.
+2. Counts the run's push, `<repository>:<branch>:<commit>`, once in each window, so the workflows one push starts, and their re-runs, are one push. For a pull request the branch and commit are its head's, from the run's `workflow_run` webhook, because its token names another commit: the merge commit GitHub makes for a `pull_request` run, and the default branch's latest commit for a `pull_request_target` run. Until that webhook is in, such a run counts as a push of its own. A pull request from a fork counts on `<fork>:<branch>`, and no pull request counts as the default branch, whatever its head branch is called.
 3. Adds both to every budget that applies, in a fixed order. A blocking budget is changed only by a conditional `UPDATE` that fails when the run would pass it; then nothing of the run is kept and the answer is `block`. A warning budget takes the run and the answer says so.
 
 The answer names the budget that decided, as `budget:<id>`, explains itself in a sentence, and holds a reservation until the run finishes:

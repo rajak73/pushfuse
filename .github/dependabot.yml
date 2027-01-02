@@ -23,6 +23,12 @@ updates:
       # The types of the oldest Node that package.json supports, so that code using a newer API fails to typecheck.
       - dependency-name: '@types/node'
         update-types: ['version-update:semver-major']
+      # Prisma 8 is a new ORM, not a new version of this one: other packages, no generated client, and a database that
+      # it has to sign first. Moving the server to it is a change of its own, so a new major version is not proposed.
+      - dependency-name: 'prisma'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@prisma/*'
+        update-types: ['version-update:semver-major']
 
   - package-ecosystem: github-actions
     directory: /

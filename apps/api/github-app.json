@@ -1,0 +1,15 @@
+{
+  "name": "PushFuse",
+  "url": "https://github.com/rajak73/pushfuse",
+  "description": "Budgets for GitHub Actions across a whole account. Reads workflow runs and jobs; never reads code.",
+  "hook_attributes": {
+    "url": "https://pushfuse.example.com/v1/webhooks/github",
+    "active": true
+  },
+  "public": false,
+  "default_permissions": {
+    "actions": "read",
+    "metadata": "read"
+  },
+  "default_events": ["workflow_run", "workflow_job"]
+}

@@ -1,8 +1,8 @@
 /// <reference lib="dom" />
 /** The page in docs/check. It runs `pushfuse scan` in the browser. */
+import { usd } from '@pushfuse/core/money';
+import { PRICE_LIST } from '@pushfuse/core/pricing';
 import { worstCost } from './estimate.ts';
-import { usd } from './limits.ts';
-import { PRICE_LIST } from './pricing.ts';
 import { RemoteError, fetchRepo, readSlug } from './remote.ts';
 import { type Finding, type ScanResult, countJobs, scan } from './scan.ts';
 import { type Repo, parseRepo } from './workflow.ts';

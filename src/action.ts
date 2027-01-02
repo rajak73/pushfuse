@@ -1,11 +1,12 @@
 import { appendFileSync, readFileSync } from 'node:fs';
+import { usd } from '@pushfuse/core/money';
+import { sourceNote } from '@pushfuse/core/sources';
 import { CONFIG_FILE, type Config, ConfigError, DEFAULTS, parseConfig } from './config.ts';
-import { DEFAULT_FAILURE_POLICY, type Decision, FAILURE_POLICIES, type FailurePolicy, decide, stricter } from './decision.ts';
+import { DEFAULT_FAILURE_POLICY, type Decision, FAILURE_POLICIES, type FailurePolicy, decide, stricter, stricterDecision } from './decision.ts';
 import { DEFAULT_JOB_REQUESTS, type Gap, type GateResult, gate } from './gate.ts';
 import { GitHub, GitHubError } from './github.ts';
-import { usd } from './limits.ts';
 import { OVERRIDE_HOURS, checkOverride } from './override.ts';
-import { sourceNote } from './sources.ts';
+import { type ServerAnswer, askServer, badServerUrl, serverDecision, serverTable } from './server.ts';
 
 interface Event {
   number?: number;
@@ -51,6 +52,17 @@ function readInputs(): Inputs {
     failurePolicy: policy as FailurePolicy,
     overrideLabel: input('override-label'),
   };
+}
+
+/**
+ * The PushFuse server to ask, or "" for none. It needs no guard against a branch's inputs: the server can only
+ * make the decision stricter, and a branch that leaves it out could as well leave out the step.
+ */
+function readServerUrl(): string {
+  const url = input('server-url');
+  const bad = url ? badServerUrl(url) : undefined;
+  if (bad) throw new ConfigError(bad);
+  return url;
 }
 
 /**
@@ -146,6 +158,7 @@ function table(result: GateResult, publicRepo: boolean): string {
 function title({ verdict, code }: Decision): string {
   if (code === 'settings') return 'pushfuse settings';
   if (code === 'over-limit') return 'Fuse blown';
+  if (code === 'budget-warning') return 'Over a budget that warns';
   if (verdict === 'block') return 'Stopped: pushfuse could not check';
   return verdict === 'warn' ? 'Fuse not fully checked' : 'Fuse holds';
 }
@@ -156,23 +169,38 @@ function annotation({ verdict, code, message }: Decision, label: string): string
   if (code === 'settings') return `::error title=pushfuse settings::${text}`;
   if (code === 'over-limit') return `::error title=Fuse blown::${text}`;
   if (verdict === 'block') return `::error title=pushfuse could not check::${text}`;
+  if (code === 'budget-warning') return `::warning title=pushfuse budget::${text}`;
   if (verdict === 'warn') return `::warning title=pushfuse could not check::${text}`;
   if (code === 'override') return `::warning title=pushfuse::${escape(`${message} The "${label}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
   return 'Fuse holds.';
 }
 
+/** What the server said and counted, less what the decision above already says. */
+function serverPart(server: ServerAnswer, decision: Decision): string[] {
+  if ('gap' in server) {
+    const { detail } = server.gap;
+    return decision.message.startsWith(detail) ? [] : [`It could not be asked. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`];
+  }
+  const { explanation, budgets } = server.answer;
+  const parts = decision.message.includes(explanation) ? [] : [explanation];
+  if (budgets.length) parts.push(serverTable(budgets));
+  return parts;
+}
+
 /** Write the summary, the outputs and the log line, and fail the step when the build must stop. */
-function report(decision: Decision, result: GateResult | undefined, publicRepo: boolean, notes: string[], label: string): void {
+function report(decision: Decision, result: GateResult | undefined, publicRepo: boolean, notes: string[], label: string, server?: ServerAnswer): void {
   const { verdict, code, message } = decision;
   const parts = [`### ${title(decision)}`];
   if (code !== 'within-limits') parts.push(message);
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote('measured'));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
+  const said = server ? serverPart(server, decision) : [];
+  if (said.length) parts.push('#### PushFuse server', ...said);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join('\n\n')}\n`);
   // blown and partial come first, as they always have.
-  const partial = !result || !!result.partial;
+  const partial = !result || !!result.partial || (server !== undefined && 'gap' in server);
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === 'over-limit'}\npartial=${partial}\ndecision=${verdict}\nreason=${code}\n`);
   console.log(annotation(decision, label));
   if (verdict === 'block' || verdict === 'require-approval') process.exitCode = 1;
@@ -188,10 +216,12 @@ function failureGap(error: unknown): Gap {
 
 async function main(): Promise<void> {
   const wanted = readInputs();
+  const serverUrl = readServerUrl();
   // Until the inputs are known to come from the default branch, they may only make the check stricter.
   let policy = stricter(wanted.failurePolicy, DEFAULT_FAILURE_POLICY);
   let label = wanted.overrideLabel === '' ? '' : DEFAULT_LABEL;
   let publicRepo = false;
+  let tokenless = false;
   let result: GateResult | undefined;
   let decision: Decision;
   const notes: string[] = [];
@@ -202,6 +232,8 @@ async function main(): Promise<void> {
     publicRepo = event.repository?.private === false;
     const slug = env.GITHUB_REPOSITORY!;
     const gh = new GitHub(slug, input('token'));
+    // pull_request_target runs in the base repository, so it gets a token when the job asks for one.
+    tokenless = (!!pr && env.GITHUB_EVENT_NAME !== 'pull_request_target' && pr.head.repo?.full_name !== slug) || env.GITHUB_ACTOR === 'dependabot[bot]';
 
     // Read the limits from the default branch, so a branch cannot raise its own.
     const file = await gh.file(CONFIG_FILE);
@@ -237,7 +269,13 @@ async function main(): Promise<void> {
     if (e instanceof ConfigError) throw e;
     decision = decide({ gap: failureGap(e), canOverride: false }, policy);
   }
-  report(decision, result, publicRepo, notes, label);
+  // A run that stops here holds nothing on the server. One that may go on asks it, and the stricter answer counts.
+  let server: ServerAnswer | undefined;
+  if (serverUrl && (decision.verdict === 'allow' || decision.verdict === 'warn')) {
+    server = await askServer({ serverUrl, env, tokenless });
+    decision = stricterDecision(decision, 'answer' in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
+  }
+  report(decision, result, publicRepo, notes, label, server);
 }
 
 try {

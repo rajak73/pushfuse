@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { type BillableJob, minutesBetween } from '@pushfuse/core/billing';
 import { type Durations, plainName } from './estimate.ts';
-import { billedMinutes, priceRunner } from './pricing.ts';
 
 export interface Run {
   id: number;
@@ -20,13 +20,8 @@ export interface Run {
   run_attempt?: number;
 }
 
-export interface Job {
+export interface Job extends BillableJob {
   name: string;
-  labels: string[];
-  status: string;
-  conclusion: string | null;
-  started_at: string | null;
-  completed_at: string | null;
 }
 
 export interface RunList {
@@ -339,22 +334,6 @@ export class GitHub {
       throw e;
     }
   }
-}
-
-export interface Bill {
-  minutes: number;
-  usd: number;
-}
-
-const minutesBetween = (from: string, to: number): number => (to - Date.parse(from)) / 60_000;
-
-/** What GitHub bills for a job. A job that is still running is billed up to now. */
-export function billJob(job: Job, publicRepo: boolean, now: number): Bill {
-  if (!job.started_at || job.conclusion === 'skipped' || job.status === 'queued' || job.labels.length === 0) return { minutes: 0, usd: 0 };
-  const runner = priceRunner(job.labels);
-  const end = job.completed_at ? Date.parse(job.completed_at) : now;
-  const minutes = billedMinutes(Math.max(minutesBetween(job.started_at, end), 1 / 60));
-  return { minutes: runner.selfHosted ? 0 : minutes, usd: publicRepo && runner.standard ? 0 : minutes * runner.usdPerMinute };
 }
 
 export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {

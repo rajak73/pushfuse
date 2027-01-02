@@ -1,8 +1,8 @@
 // reconcile: the run history next to GitHub's billing usage report, day by day.
 import assert from 'node:assert/strict';
 import { type TestContext, test } from 'node:test';
+import { PRICE_LIST } from '@pushfuse/core/pricing';
 import type { Job, Run } from '../src/github.ts';
-import { PRICE_LIST } from '../src/pricing.ts';
 import { type UsageRow, lastFullDays, monthsOf, readUsage, reconcile } from '../src/reconcile.ts';
 import { type Route, cli, fakeGitHub, makeJob, makeRun, routes, tempDir } from './helpers.ts';
 

@@ -43,10 +43,47 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
+      # The CLI and the action need nothing from apps/, so the server's packages stay out.
+      - run: npm ci --workspace=packages/core --include-workspace-root
       - run: npm run check
       - name: The committed build matches the source
         run: git diff --exit-code dist docs/check
+
+  # The PushFuse server in apps/api, against a real Postgres.
+  api:
+    needs: fuse
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    name: api (Node ${{ matrix.node }})
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: pushfuse
+          POSTGRES_PASSWORD: pushfuse
+          POSTGRES_DB: pushfuse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pushfuse"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://pushfuse:pushfuse@localhost:5432/pushfuse
+      PRISMA_HIDE_UPDATE_MESSAGE: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run check --workspace @pushfuse/api
 
   # Blow the fuse on purpose, on GitHub itself, and check that it really stops.
   # Only on pull requests, because pushes to the default branch have no hourly limit.

@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  ContractError,
+  type DecisionResponse,
+  audienceFor,
+  parseDecisionRequest,
+  parseDecisionResponse,
+  parseProblem,
+  releasePath,
+} from '../src/api.ts';
+import { fromMicros, toMicros, usd } from '../src/money.ts';
+
+const rejected = (message: string) => (e: unknown): boolean => e instanceof ContractError && e.message === message;
+
+const answer: DecisionResponse = {
+  id: 'dec_1',
+  verdict: 'allow',
+  rule: null,
+  explanation: 'Every budget holds.',
+  reservation: { id: 'res_1', usdMicros: 120_000, expiresAt: '2027-01-02T06:00:00.000Z' },
+  budgets: [
+    {
+      id: 'bud_1',
+      scope: 'branch',
+      period: 'hour',
+      onExceed: 'block',
+      windowStart: '2027-01-02T00:00:00.000Z',
+      usedUsdMicros: 120_000,
+      limitUsdMicros: null,
+      pushes: 3,
+      limitPushes: 20,
+    },
+  ],
+};
+
+test('a decision reads back as it was written, without fields this version does not know', () => {
+  assert.deepEqual(parseDecisionResponse(JSON.parse(JSON.stringify(answer))), answer);
+  const newer = { ...answer, policyVersion: 7, budgets: [{ ...answer.budgets[0], agent: 'codex' }] };
+  assert.deepEqual(parseDecisionResponse(newer), answer);
+  assert.deepEqual(parseDecisionResponse({ ...answer, reservation: null, rule: 'budget:bud_1', verdict: 'block' }).reservation, null);
+});
+
+test('a decision of the wrong shape names the field', () => {
+  const wrong = (body: unknown, message: string): void => assert.throws(() => parseDecisionResponse(body), rejected(message));
+  wrong('<html>', 'the answer should be an object');
+  wrong([], 'the answer should be an object');
+  wrong({ ...answer, verdict: 'maybe' }, 'verdict should be "allow", "warn", "block" or "require-approval"');
+  wrong({ ...answer, id: '' }, 'id should be a string that is not empty');
+  wrong({ ...answer, budgets: undefined }, 'budgets should be a list');
+  wrong({ ...answer, reservation: { ...answer.reservation, usdMicros: 1.5 } }, 'reservation.usdMicros should be a whole number, 0 or more');
+  wrong({ ...answer, reservation: { ...answer.reservation, expiresAt: 'soon' } }, 'reservation.expiresAt should be a date and time');
+  wrong({ ...answer, budgets: [{ ...answer.budgets[0], scope: 'team' }] }, 'budgets[0].scope should be "org", "repository" or "branch"');
+  wrong({ ...answer, budgets: [{ ...answer.budgets[0], pushes: -1 }] }, 'budgets[0].pushes should be a whole number, 0 or more');
+  wrong({ ...answer, budgets: [{ ...answer.budgets[0], limitPushes: '20' }] }, 'budgets[0].limitPushes should be a whole number, 0 or more');
+});
+
+test('a decision request carries only a whole, non-negative estimate', () => {
+  assert.deepEqual(parseDecisionRequest(undefined), {});
+  assert.deepEqual(parseDecisionRequest({}), {});
+  assert.deepEqual(parseDecisionRequest({ estimateUsdMicros: 0, repository: 'other/repo' }), { estimateUsdMicros: 0 });
+  assert.deepEqual(parseDecisionRequest({ estimateUsdMicros: 30_000 }), { estimateUsdMicros: 30_000 });
+  for (const estimate of [-1, 0.5, '30000', Number.MAX_SAFE_INTEGER + 1, null]) {
+    assert.throws(() => parseDecisionRequest({ estimateUsdMicros: estimate }), rejected('estimateUsdMicros should be a whole number, 0 or more'));
+  }
+  assert.throws(() => parseDecisionRequest('estimate'), rejected('the body should be an object'));
+});
+
+test('a problem is read only when it has the fields RFC 9457 names', () => {
+  assert.deepEqual(parseProblem({ type: 'about:blank', title: 'Forbidden', status: 403, detail: 'Not installed.', extra: 1 }), {
+    type: 'about:blank',
+    title: 'Forbidden',
+    status: 403,
+    detail: 'Not installed.',
+  });
+  assert.deepEqual(parseProblem({ type: 'about:blank', title: 'Bad Gateway', status: 502 }), { type: 'about:blank', title: 'Bad Gateway', status: 502 });
+  assert.equal(parseProblem({ message: 'Not Found' }), undefined);
+  assert.equal(parseProblem('Bad Gateway'), undefined);
+  assert.equal(parseProblem(null), undefined);
+});
+
+test('the OIDC audience is the server origin, so a token for one server is no good at another', () => {
+  assert.equal(audienceFor('https://pushfuse.example.com/'), 'https://pushfuse.example.com');
+  assert.equal(audienceFor('https://pushfuse.example.com:8443/some/path?x=1'), 'https://pushfuse.example.com:8443');
+  assert.notEqual(audienceFor('https://a.example.com'), audienceFor('https://b.example.com'));
+  assert.equal(releasePath('res/1'), '/v1/reservations/res%2F1/release');
+});
+
+test('micro-dollars add up exactly where dollars do not', () => {
+  assert.equal(toMicros(0.006), 6000);
+  assert.equal(toMicros(0.1) + toMicros(0.2), toMicros(0.3));
+  assert.notEqual(0.1 + 0.2, 0.3);
+  assert.equal(fromMicros(1_234_500_000), 1234.5);
+  assert.equal(usd(fromMicros(1_234_500_000)), '$1,234.50');
+  assert.equal(usd(fromMicros(1)), '<$0.01');
+});

@@ -1,0 +1,34 @@
+{
+  "name": "@pushfuse/api",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The PushFuse server: budgets for a whole GitHub account, kept up to date by a GitHub App and asked by the pushfuse action.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "generate": "prisma generate",
+    "typecheck": "prisma generate && tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
+    "check": "npm run typecheck && npm test",
+    "migrate": "prisma migrate deploy",
+    "start": "node src/main.ts",
+    "budgets": "node src/cli/budgets.ts"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "@pushfuse/core": "*",
+    "fastify": "^5.12.10",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.16.0",
+    "pg": "^8.23.1",
+    "prisma": "7.10.1",
+    "typescript": "^7.1.2"
+  }
+}

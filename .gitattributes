@@ -1,0 +1,3 @@
+# The archives GitHub makes of a tag or a branch are what the action downloads and npx installs.
+# They are MIT, so they leave out the proprietary server. See LICENSING.md.
+/apps export-ignore

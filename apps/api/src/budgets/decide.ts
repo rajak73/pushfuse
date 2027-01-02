@@ -211,7 +211,7 @@ interface Counted {
 }
 
 /** The run as the workflow_run webhook told the server of it, if it has. */
-interface StoredRun {
+export interface StoredRun {
   headBranch: string | null;
   headSha: string;
   /** owner/name, null when the fork is gone. */
@@ -223,14 +223,14 @@ interface StoredRun {
  * pull request always, whatever its head branch is called. When the server does not know the default branch yet,
  * it counts the branch too, because a budget that applies too often is safer than one that is skipped.
  */
-const branchCounted = (branch: string | null, pullRequest: boolean, defaultBranch: string | null): string | null =>
+export const branchCounted = (branch: string | null, pullRequest: boolean, defaultBranch: string | null): string | null =>
   branch !== null && (pullRequest || branch !== defaultBranch) ? branch : null;
 
 /**
  * The branch a run of a pull request counts on: the head branch, named with its fork when it comes from one, so
  * that a fork's "main" is neither the default branch nor any branch of the repository itself.
  */
-const pullRequestBranch = (stored: StoredRun, repository: string): string | null =>
+export const pullRequestBranch = (stored: StoredRun, repository: string): string | null =>
   stored.headBranch !== null && stored.headRepository !== null && stored.headRepository !== repository ? `${stored.headRepository}:${stored.headBranch}` : stored.headBranch;
 
 /**
@@ -260,7 +260,7 @@ async function countedAs(tx: Tx, { repositoryId, defaultBranch, run }: Asker): P
  * The budgets that apply to a run of the repository, in id order: the branch budgets only when the run counts on a
  * branch. Every transaction takes the window rows in this order, so two never wait on each other in a circle.
  */
-function budgetsFor(tx: Tx, orgId: string, repositoryId: string, branch: string | null): Promise<Budget[]> {
+export function budgetsFor(tx: Tx, orgId: string, repositoryId: string, branch: string | null): Promise<Budget[]> {
   return tx.budget.findMany({
     where: {
       orgId,
@@ -272,7 +272,7 @@ function budgetsFor(tx: Tx, orgId: string, repositoryId: string, branch: string 
 }
 
 /** The window's row, made the first time a run falls in it. */
-async function windowFor(tx: Tx, orgId: string, c: Counter): Promise<string> {
+export async function windowFor(tx: Tx, orgId: string, c: { budget: Budget; branch: string; windowStart: Date }): Promise<string> {
   await tx.$executeRaw`
     INSERT INTO budget_window (org_id, budget_id, branch, window_start) VALUES (${orgId}::uuid, ${c.budget.id}::uuid, ${c.branch}, ${c.windowStart})
     ON CONFLICT (budget_id, branch, window_start) DO NOTHING`;

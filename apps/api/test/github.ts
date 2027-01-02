@@ -142,6 +142,7 @@ export const workflowRunEvent = ({
 export interface JobFields {
   id?: number;
   runId?: number;
+  attempt?: number;
   status?: string;
   conclusion?: string | null;
   labels?: string[];
@@ -155,6 +156,7 @@ export interface JobFields {
 export const workflowJobEvent = ({
   id = 8001,
   runId = 7001,
+  attempt = 1,
   status = 'completed',
   conclusion = status === 'completed' ? 'success' : null,
   labels = ['ubuntu-latest'],
@@ -167,7 +169,7 @@ export const workflowJobEvent = ({
   workflow_job: {
     id,
     run_id: runId,
-    run_attempt: 1,
+    run_attempt: attempt,
     node_id: `CR_${id}`,
     head_sha: '0123456789abcdef0123456789abcdef01234567',
     head_branch: branch,

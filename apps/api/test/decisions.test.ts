@@ -386,6 +386,67 @@ test('when a run finishes, what its jobs cost takes the place of its estimate', 
   assert.equal(await used(), 64_000n);
 });
 
+test('a released run still counts what its jobs cost, but not its push', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { limitUsd: 1, limitPushes: 5 });
+  const window = () => db.budgetWindow.findFirstOrThrow({ select: { usedUsdMicros: true, pushes: true } });
+  const answer = await decision(app, {}, { estimate: 300_000 });
+  const token = await runToken();
+  const res = await app.inject({ method: 'POST', url: releasePath(answer.reservation!.id), headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(await window(), { usedUsdMicros: 0n, pushes: 0 });
+
+  // Its jobs ran all the same.
+  await deliver(app, 'workflow_job', workflowJobEvent({ id: 1 }));
+  await deliver(app, 'workflow_run', workflowRunEvent({ id: 7001 }));
+  await drain(db);
+  assert.deepEqual(await window(), { usedUsdMicros: 24_000n, pushes: 0 });
+  await deliver(app, 'workflow_job', workflowJobEvent({ id: 2, labels: ['windows-latest'] }));
+  await drain(db);
+  assert.deepEqual(await window(), { usedUsdMicros: 64_000n, pushes: 0 });
+  assert.equal((await db.reservation.findUniqueOrThrow({ where: { id: answer.reservation!.id } })).status, 'released');
+  const again = await app.inject({ method: 'POST', url: releasePath(answer.reservation!.id), headers: { authorization: `Bearer ${token}` } });
+  assert.equal(again.statusCode, 200);
+  assert.deepEqual(await window(), { usedUsdMicros: 64_000n, pushes: 0 });
+});
+
+test('a run attempt that held nothing still counts what its jobs cost, in the windows it started in', async (t) => {
+  const { app, db } = await setup(t);
+  const daily = await budget(db, { limitUsd: 1, limitPushes: 5 });
+  const perBranch = await budget(db, { scope: 'branch', limitUsd: 1 });
+  const used = async (budgetId: string) => (await db.budgetWindow.findMany({ where: { budgetId }, select: { branch: true, usedUsdMicros: true, pushes: true } }));
+  const receive = async (...events: [string, object][]) => {
+    for (const [event, payload] of events) assert.equal((await deliver(app, event, payload)).statusCode, 202);
+    await drain(db);
+  };
+
+  // The first attempt asks, and its job fails.
+  await decision(app, { runId: 7001, branch: 'feature' }, { estimate: 100_000 });
+  await receive(['workflow_job', workflowJobEvent({ id: 1, branch: 'feature', conclusion: 'failure' })], ['workflow_run', workflowRunEvent({ id: 7001, branch: 'feature', conclusion: 'failure' })]);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 24_000n, pushes: 1 }]);
+
+  // "Re-run failed jobs" runs the failed job again, but not the job that asks, which passed.
+  const rerun = [
+    ['workflow_job', workflowJobEvent({ id: 2, attempt: 2, branch: 'feature' })],
+    ['workflow_run', workflowRunEvent({ id: 7001, attempt: 2, branch: 'feature', updatedAt: '2027-01-02T10:15:00Z' })],
+  ] as [string, object][];
+  await receive(...rerun);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 48_000n, pushes: 1 }]);
+  assert.deepEqual(await used(perBranch.id), [{ branch: 'feature', usedUsdMicros: 48_000n, pushes: 1 }]);
+  // The same webhooks again change nothing, and a job whose webhook comes after its run's adds its cost.
+  await receive(...rerun);
+  await receive(['workflow_job', workflowJobEvent({ id: 3, attempt: 2, branch: 'feature', labels: ['windows-latest'] })]);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 88_000n, pushes: 1 }]);
+
+  // A workflow that leaves the action out counts too, on the default branch in no branch budget.
+  await receive(['workflow_job', workflowJobEvent({ id: 4, runId: 7002 })], ['workflow_run', workflowRunEvent({ id: 7002 })]);
+  assert.deepEqual(await used(daily.id), [{ branch: '', usedUsdMicros: 112_000n, pushes: 1 }]);
+  assert.deepEqual(await used(perBranch.id), [{ branch: 'feature', usedUsdMicros: 88_000n, pushes: 1 }]);
+  // A job that finishes while its run goes on waits for the run: it may still ask.
+  await receive(['workflow_job', workflowJobEvent({ id: 5, runId: 7003 })]);
+  assert.equal(await db.reservation.count({ where: { githubRunId: 7003n } }), 0);
+});
+
 test('a run not heard of again counts at its estimate, until its measured cost comes in', async (t) => {
   const { app, db } = await setup(t);
   await budget(db, { limitUsd: 1 });

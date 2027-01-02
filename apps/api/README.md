@@ -130,7 +130,8 @@ A run attempt gets one answer. Asking again, from another job of the run or with
 
 - **Committed at what the run cost.** When the `workflow_run` webhook says the run completed, the measured cost of its jobs replaces the estimate in every window it holds. A job whose webhook arrives later adds its cost.
 - **Committed at the estimate.** A run that has not finished 6 hours after its decision counts as finished at what it holds, so a lost webhook cannot hold a budget forever. If the run's webhook comes later, the measured cost still takes its place.
-- **Released.** `POST /v1/reservations/{id}/release`, with a token of the same run, gives back its dollars and its push, unless another run of the same push still counts it. A finished run cannot be released: what it cost stays counted.
+- **Released.** `POST /v1/reservations/{id}/release`, with a token of the same run, gives back its dollars and its push, unless another run of the same push still counts it. What its jobs cost still counts once the run finishes, so a run that goes on after all is not free. A finished run cannot be released: what it cost stays counted.
+- **Entered when it finishes.** A run attempt that held nothing counts at what its jobs cost, in every budget that applies to it, in the windows it started in: one that re-ran only its failed jobs, which leaves out the job that asks; a workflow without the action; and a run a budget stopped. It counts no push, as only a run that asks does.
 
 ### Concurrency and tenants
 
@@ -141,7 +142,7 @@ A decision counts only in the budgets of the account and repository the token na
 ### Limits of this version
 
 - Only tokens from github.com are taken. GitHub Enterprise Server and GitHub Enterprise Cloud with data residency sign with other issuers, which the server does not trust yet.
-- The server decides only for runs that ask it. A workflow that leaves the action out, or a branch that changes the workflow, is not stopped by a budget.
+- The server decides only for runs that ask it. A workflow that leaves the action out, or a branch that changes the workflow, is not stopped by a budget, though what it costs counts in the budgets.
 - An answer shows each budget that applied, with its usage, to the run that asked. An org budget's usage is therefore visible to the workflows of every repository the App is installed on.
 - The server has no rate limit of its own. Put it behind a proxy that has one.
 

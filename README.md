@@ -199,7 +199,7 @@ The limits above count one repository. With `server-url`, the action also asks a
 ```
 
 - **The server can only stop more.** The action asks it only when its own check lets the run through, and the stricter answer counts. A run the action stops asks nothing.
-- **Every job of one run attempt gets the same answer.** The run holds what it is expected to cost in each budget until its jobs finish, and then what they really cost takes its place. The summary shows each budget with what is used or held.
+- **Every job of one run attempt gets the same answer.** The run holds what it is expected to cost in each budget until its jobs finish, and then what they really cost takes its place. Runs that do not ask count at what they cost too, such as a re-run of only the failed jobs, which leaves the job with the action out. The summary shows each budget with what is used or held.
 - **`failure-policy` decides when the server can't answer,** as it does for GitHub:
 
   | What happened | `reason` | `auto` (default) | `open` | `closed` |

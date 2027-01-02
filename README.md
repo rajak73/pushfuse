@@ -164,9 +164,9 @@ Before it gives up, the action tries a request once more after a server error or
 | Output | Values |
 |---|---|
 | `decision` | `allow`, `warn`, `block` or `require-approval`. The step fails on the last two. |
-| `reason` | `within-limits`, `over-limit`, `override`, `rate-limited`, `forbidden`, `unavailable`, `incomplete` or `settings` |
+| `reason` | `within-limits`, `over-limit`, `override`, `budget-warning`, `rate-limited`, `forbidden`, `unavailable`, `incomplete` or `settings`. `budget-warning` is a [server budget](#one-budget-for-the-whole-account) that only warns |
 | `blown` | `true` when a limit was passed and not lifted |
-| `partial` | `true` when the history was not counted in full |
+| `partial` | `true` when the history was not counted in full, or the server could not be asked |
 
 #### The override label
 
@@ -181,6 +181,35 @@ The label lifts the limits for the branch: the pushes an hour and the dollars fo
 #### Inputs a branch can't loosen
 
 A branch can change its own workflow files, and with them the inputs it passes to the action. So inputs may always tighten what the default branch sets, but they may loosen it only when the run uses the default branch's workflows: on the default branch itself, or when the `.github` folder of the commit is the same as the default branch's. Loosening means a higher limit than `.pushfuse.yml` (or the defaults when there is no file), `max-job-requests` under 100, `failure-policy: open`, or an `override-label` with another name. Otherwise those inputs are set aside, and the summary names them. The check costs two requests, and the action makes them only when an input loosens something.
+
+#### One budget for the whole account
+
+The limits above count one repository. With `server-url`, the action also asks a [PushFuse server](apps/api/README.md), which keeps budgets across every repository of an account: dollars, pushes or both in a calendar hour, day or month, for the account, for a repository, or for each of its branches. The job has to be able to prove which run it is, so it needs `id-token: write`:
+
+```yaml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: rajak73/pushfuse@v1
+        with:
+          server-url: https://pushfuse.example.com
+```
+
+- **The server can only stop more.** The action asks it only when its own check lets the run through, and the stricter answer counts. A run the action stops asks nothing.
+- **Every job of one run attempt gets the same answer.** The run holds what it is expected to cost in each budget until its jobs finish, and then what they really cost takes its place. The summary shows each budget with what is used or held.
+- **`failure-policy` decides when the server can't answer,** as it does for GitHub:
+
+  | What happened | `reason` | `auto` (default) | `open` | `closed` |
+  |---|---|---|---|---|
+  | The server refused the run (401 or 403), as when its GitHub App is not installed, or the job lacks `id-token: write` | `forbidden` | block | warn | block |
+  | The server takes no more requests for now (429) | `rate-limited` | block | warn | block |
+  | The server failed or did not answer, twice, or its answer does not fit the API | `unavailable` | warn | warn | block |
+
+  GitHub gives no token to a pull request from a fork, and may give none to Dependabot's. Their authors can't change that, so it counts as `unavailable`.
+- **Without `server-url` nothing changes.** The action sends nothing to anyone but GitHub.
 
 ## Limits
 
@@ -266,6 +295,7 @@ Invoiced dollars come from GitHub's billing usage report. "Invoiced" is at list 
 - **Runner labels that GitHub's price list doesn't have** are priced as the smallest paid runner, also in public repositories, and the summary says which ones were guessed. Put `self-hosted` in `runs-on` for your own machines, and they cost nothing.
 - **The override label trusts write access.** A tool that acts with a person's own token counts as that person. Give agents a token without write access, or a GitHub App, whose labels never count.
 - **A branch that changes its workflow can still remove the fuse.** Inputs can't raise the limits, but the jobs run from the branch's workflow. A required `fuse` check stops the merge, and a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) stops the spending.
+- **The PushFuse server is yours to run.** Nobody hosts one yet, it trusts OIDC tokens from github.com only, and budgets are set from the command line until there is a dashboard. [What it does and doesn't do](apps/api/README.md#limits-of-this-version).
 - **The hook lets a push through when it can't decide,** and says why. A bug there should never keep you from your work. The action follows `failure-policy`, above.
 
 ## Can you trust the job count?
@@ -278,7 +308,7 @@ We scanned the workflows of 39 well-known open-source projects. In 35 of them, a
 
 ## What's next
 
-- One budget for a whole organisation, with limits per team and per agent
+- Limits per team and per agent on the server, and a dashboard to set them
 - GitLab CI and Buildkite
 - A message in Slack when a fuse blows
 

@@ -14,7 +14,8 @@ export const FAILURE_POLICIES = ['open', 'auto', 'closed'] as const;
 export type FailurePolicy = (typeof FAILURE_POLICIES)[number];
 export const DEFAULT_FAILURE_POLICY: FailurePolicy = 'auto';
 
-export type Code = 'within-limits' | 'over-limit' | 'override' | Gap['kind'] | 'settings';
+/** budget-warning: the run passes a PushFuse server budget that only warns. */
+export type Code = 'within-limits' | 'over-limit' | 'override' | 'budget-warning' | Gap['kind'] | 'settings';
 
 export interface Decision {
   verdict: Verdict;
@@ -32,6 +33,13 @@ const STOPS: Record<FailurePolicy, readonly Gap['kind'][]> = {
 /** The policy that stops in more cases. Each one stops in every case the one before it does. */
 export const stricter = (a: FailurePolicy, b: FailurePolicy): FailurePolicy =>
   FAILURE_POLICIES.indexOf(a) >= FAILURE_POLICIES.indexOf(b) ? a : b;
+
+/** From the least strict to the most. A block cannot be lifted by a label, so it is stricter than approval. */
+const STRICTNESS: readonly Verdict[] = ['allow', 'warn', 'require-approval', 'block'];
+
+/** The decision that stops more of the two. When they are as strict, the first, which is the action's own. */
+export const stricterDecision = (a: Decision, b: Decision): Decision =>
+  STRICTNESS.indexOf(b.verdict) > STRICTNESS.indexOf(a.verdict) ? b : a;
 
 export interface Facts {
   /** The limit that was passed and not lifted. */

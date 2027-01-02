@@ -9,10 +9,11 @@ import { GITHUB_ACTIONS_ISSUER, githubActionsTokens } from '../src/auth/oidc.ts'
 export const AUDIENCE = 'https://pushfuse.test';
 
 const { publicKey, privateKey } = await generateKeyPair('RS256');
-const keys = createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' }] });
+/** The test key, published as GitHub publishes its own. */
+export const testKeys = createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' }] });
 
 /** Checks tokens the way the server checks GitHub's, against the test key. */
-export const testTokens = githubActionsTokens({ audience: AUDIENCE, keys });
+export const testTokens = githubActionsTokens({ audience: AUDIENCE, keys: testKeys });
 
 export const SHA = '0123456789abcdef0123456789abcdef01234567';
 

@@ -20,6 +20,8 @@ inputs:
   failure-policy:
     description: What to do when GitHub cannot give the whole history. "auto" stops the build when the rate limit is used up or the token lacks a permission, and warns when GitHub is failing or the history is incomplete. "open" always warns. "closed" always stops.
     default: auto
+  server-url:
+    description: A PushFuse server to ask as well, such as https://pushfuse.example.com, for budgets that span the whole account. It can only make the decision stricter. The job needs "id-token: write". Empty unless set, and then the action sends nothing anywhere but to GitHub.
   override-label:
     description: A pull request with this label is let past its branch limits, never the one for the repository, when a person with write access added it in the last 24 hours. Leave empty to turn this off.
     default: pushfuse-override
@@ -27,11 +29,11 @@ outputs:
   blown:
     description: '"true" when a limit was reached and not lifted.'
   partial:
-    description: '"true" when job history is incomplete or GitHub could not be checked.'
+    description: '"true" when job history is incomplete, or GitHub or the PushFuse server could not be checked.'
   decision:
     description: '"allow", "warn", "block" or "require-approval". The step fails on the last two.'
   reason:
-    description: '"within-limits", "over-limit", "override", "rate-limited", "forbidden", "unavailable", "incomplete" or "settings".'
+    description: '"within-limits", "over-limit", "override", "budget-warning", "rate-limited", "forbidden", "unavailable", "incomplete" or "settings". budget-warning is a PushFuse server budget that only warns.'
 runs:
   using: node24
   main: dist/action.js

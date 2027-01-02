@@ -155,6 +155,8 @@ export TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres
 npm run check --workspace @pushfuse/api   # types and tests
 ```
 
+`test/action.test.ts` runs the action as it is built, `dist/action.js` at the root, against this server. After changing the action, run `npm run build` at the root first.
+
 One test applies every migration and then asks Prisma for the difference from `prisma/schema.prisma`, so a schema change without its migration fails. To write the migration for a change, point `DATABASE_URL` at a database that has every migration so far, and run:
 
 ```sh

@@ -604,8 +604,8 @@ var require_Node = __commonJS({
         };
         const res = toJS.toJS(this, "", ctx);
         if (typeof onAnchor === "function")
-          for (const { count, res: res2 } of ctx.anchors.values())
-            onAnchor(res2, count);
+          for (const { count: count2, res: res2 } of ctx.anchors.values())
+            onAnchor(res2, count2);
         return typeof reviver === "function" ? applyReviver.applyReviver(reviver, { "": res }, "", res) : res;
       }
     };
@@ -713,13 +713,13 @@ var require_Alias = __commonJS({
         const anchor = anchors2 && source && anchors2.get(source);
         return anchor ? anchor.count * anchor.aliasCount : 0;
       } else if (identity.isCollection(node)) {
-        let count = 0;
+        let count2 = 0;
         for (const item of node.items) {
           const c = getAliasCount(doc, item, anchors2);
-          if (c > count)
-            count = c;
+          if (c > count2)
+            count2 = c;
         }
-        return count;
+        return count2;
       } else if (identity.isPair(node)) {
         const kc = getAliasCount(doc, node.key, anchors2);
         const vc = getAliasCount(doc, node.value, anchors2);
@@ -1003,14 +1003,14 @@ var require_foldFlowLines = __commonJS({
     var FOLD_FLOW = "flow";
     var FOLD_BLOCK = "block";
     var FOLD_QUOTED = "quoted";
-    function foldFlowLines(text, indent, mode = "flow", { indentAtStart, lineWidth = 80, minContentWidth = 20, onFold, onOverflow } = {}) {
+    function foldFlowLines(text2, indent, mode = "flow", { indentAtStart, lineWidth = 80, minContentWidth = 20, onFold, onOverflow } = {}) {
       if (!lineWidth || lineWidth < 0)
-        return text;
+        return text2;
       if (lineWidth < minContentWidth)
         minContentWidth = 0;
       const endStep = Math.max(1 + minContentWidth, 1 + lineWidth - indent.length);
-      if (text.length <= endStep)
-        return text;
+      if (text2.length <= endStep)
+        return text2;
       const folds = [];
       const escapedFolds = {};
       let end = lineWidth - indent.length;
@@ -1027,14 +1027,14 @@ var require_foldFlowLines = __commonJS({
       let escStart = -1;
       let escEnd = -1;
       if (mode === FOLD_BLOCK) {
-        i = consumeMoreIndentedLines(text, i, indent.length);
+        i = consumeMoreIndentedLines(text2, i, indent.length);
         if (i !== -1)
           end = i + endStep;
       }
-      for (let ch; ch = text[i += 1]; ) {
+      for (let ch; ch = text2[i += 1]; ) {
         if (mode === FOLD_QUOTED && ch === "\\") {
           escStart = i;
-          switch (text[i + 1]) {
+          switch (text2[i + 1]) {
             case "x":
               i += 3;
               break;
@@ -1051,12 +1051,12 @@ var require_foldFlowLines = __commonJS({
         }
         if (ch === "\n") {
           if (mode === FOLD_BLOCK)
-            i = consumeMoreIndentedLines(text, i, indent.length);
+            i = consumeMoreIndentedLines(text2, i, indent.length);
           end = i + indent.length + endStep;
           split = void 0;
         } else {
           if (ch === " " && prev && prev !== " " && prev !== "\n" && prev !== "	") {
-            const next = text[i + 1];
+            const next = text2[i + 1];
             if (next && next !== " " && next !== "\n" && next !== "	")
               split = i;
           }
@@ -1068,12 +1068,12 @@ var require_foldFlowLines = __commonJS({
             } else if (mode === FOLD_QUOTED) {
               while (prev === " " || prev === "	") {
                 prev = ch;
-                ch = text[i += 1];
+                ch = text2[i += 1];
                 overflow = true;
               }
               const j = i > escEnd + 1 ? i - 2 : escStart - 1;
               if (escapedFolds[j])
-                return text;
+                return text2;
               folds.push(j);
               escapedFolds[j] = true;
               end = j + endStep;
@@ -1088,39 +1088,39 @@ var require_foldFlowLines = __commonJS({
       if (overflow && onOverflow)
         onOverflow();
       if (folds.length === 0)
-        return text;
+        return text2;
       if (onFold)
         onFold();
-      let res = text.slice(0, folds[0]);
+      let res = text2.slice(0, folds[0]);
       for (let i2 = 0; i2 < folds.length; ++i2) {
         const fold = folds[i2];
-        const end2 = folds[i2 + 1] || text.length;
+        const end2 = folds[i2 + 1] || text2.length;
         if (fold === 0)
           res = `
-${indent}${text.slice(0, end2)}`;
+${indent}${text2.slice(0, end2)}`;
         else {
           if (mode === FOLD_QUOTED && escapedFolds[fold])
-            res += `${text[fold]}\\`;
+            res += `${text2[fold]}\\`;
           res += `
-${indent}${text.slice(fold + 1, end2)}`;
+${indent}${text2.slice(fold + 1, end2)}`;
         }
       }
       return res;
     }
-    function consumeMoreIndentedLines(text, i, indent) {
+    function consumeMoreIndentedLines(text2, i, indent) {
       let end = i;
       let start = i + 1;
-      let ch = text[start];
+      let ch = text2[start];
       while (ch === " " || ch === "	") {
         if (i < start + indent) {
-          ch = text[++i];
+          ch = text2[++i];
         } else {
           do {
-            ch = text[++i];
+            ch = text2[++i];
           } while (ch && ch !== "\n");
           end = i;
           start = i + 1;
-          ch = text[start];
+          ch = text2[start];
         }
       }
       return end;
@@ -3672,8 +3672,8 @@ var require_Document = __commonJS({
         };
         const res = toJS.toJS(this.contents, jsonArg ?? "", ctx);
         if (typeof onAnchor === "function")
-          for (const { count, res: res2 } of ctx.anchors.values())
-            onAnchor(res2, count);
+          for (const { count: count2, res: res2 } of ctx.anchors.values())
+            onAnchor(res2, count2);
         return typeof reviver === "function" ? applyReviver.applyReviver(reviver, { "": res }, "", res) : res;
       }
       /**
@@ -3750,12 +3750,12 @@ var require_errors = __commonJS({
         lineStr = prev + lineStr;
       }
       if (/[^ ]/.test(lineStr)) {
-        let count = 1;
+        let count2 = 1;
         const end = error.linePos[1];
         if (end?.line === line && end.col > col) {
-          count = Math.max(1, Math.min(end.col - col, 80 - ci));
+          count2 = Math.max(1, Math.min(end.col - col, 80 - ci));
         }
-        const pointer = " ".repeat(ci) + "^".repeat(count);
+        const pointer = " ".repeat(ci) + "^".repeat(count2);
         error.message += `:
 
 ${lineStr}
@@ -7371,6 +7371,8 @@ import { appendFileSync, readFileSync } from "node:fs";
 
 // packages/core/src/money.ts
 var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+var MICROS = 1e6;
+var fromMicros = (micros2) => micros2 / MICROS;
 
 // packages/core/src/pricing.ts
 var PRICE_LIST = { version: "2026-12-30" };
@@ -7437,8 +7439,8 @@ var ConfigError = class extends Error {
 };
 var KEYS = ["limits", "assume-minutes", "only-agents", "public-repo"];
 var LIMIT_KEYS = ["pushes-per-hour", "usd-per-branch-per-day", "usd-per-day"];
-function parseConfig(text) {
-  const raw = (0, import_yaml.parse)(text) ?? {};
+function parseConfig(text2) {
+  const raw = (0, import_yaml.parse)(text2) ?? {};
   if (typeof raw !== "object" || Array.isArray(raw)) throw new ConfigError(`${CONFIG_FILE} should be a list of settings`);
   const top = raw;
   const limits = top.limits ?? {};
@@ -7592,10 +7594,10 @@ var GitHub = class {
     const prefix = `GitHub answered ${status} for ${where}`;
     if (primary || secondary) {
       const now = Date.now();
-      const retryAt = retryAfter !== void 0 ? now + retryAfter * 1e3 : primary ? this.reset : now + SECONDARY_WAIT;
-      const until = retryAt === void 0 ? "" : ` until ${clock(retryAt)}`;
+      const retryAt2 = retryAfter !== void 0 ? now + retryAfter * 1e3 : primary ? this.reset : now + SECONDARY_WAIT;
+      const until = retryAt2 === void 0 ? "" : ` until ${clock(retryAt2)}`;
       const what = primary ? `the API rate limit for this token is used up${until}` : `a secondary rate limit is in force${until}`;
-      const error = new GitHubError(status, `${prefix}: ${what}`, { kind: "rate-limited", retryAt });
+      const error = new GitHubError(status, `${prefix}: ${what}`, { kind: "rate-limited", retryAt: retryAt2 });
       const wait = secondary && retryAfter !== void 0 ? retryAfter * 1e3 : void 0;
       return { error, retryIn: wait !== void 0 && wait <= MAX_RETRY_WAIT ? wait : void 0 };
     }
@@ -7729,6 +7731,8 @@ var STOPS = {
   closed: ["rate-limited", "forbidden", "unavailable", "incomplete"]
 };
 var stricter = (a, b) => FAILURE_POLICIES.indexOf(a) >= FAILURE_POLICIES.indexOf(b) ? a : b;
+var STRICTNESS = ["allow", "warn", "require-approval", "block"];
+var stricterDecision = (a, b) => STRICTNESS.indexOf(b.verdict) > STRICTNESS.indexOf(a.verdict) ? b : a;
 function decide(facts, policy) {
   const { over, override, lifted, gap } = facts;
   if (over) {
@@ -7915,6 +7919,192 @@ async function checkOverride(gh, pr, label, now = Date.now()) {
   return { granted: true, note: `@${who.login} added ${name} ${hoursAgo(Math.max(0, age))}.` };
 }
 
+// src/server.ts
+import { setTimeout as sleep2 } from "node:timers/promises";
+
+// packages/core/src/api.ts
+var DECISIONS_PATH = "/v1/decisions";
+var audienceFor = (serverUrl) => new URL(serverUrl).origin;
+var VERDICTS = ["allow", "warn", "block", "require-approval"];
+var SCOPES = ["org", "repository", "branch"];
+var PERIODS = ["hour", "day", "month"];
+var ON_EXCEED = ["warn", "block"];
+var ContractError = class extends Error {
+};
+function fail(at, want) {
+  throw new ContractError(`${at} should be ${want}`);
+}
+var record = (v, at) => typeof v === "object" && v !== null && !Array.isArray(v) ? v : fail(at, "an object");
+var text = (v, at) => typeof v === "string" && v !== "" ? v : fail(at, "a string that is not empty");
+var time = (v, at) => typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v : fail(at, "a date and time");
+var count = (v, at) => Number.isSafeInteger(v) && v >= 0 ? v : fail(at, "a whole number, 0 or more");
+var nullable = (check) => (v, at) => v === null ? null : check(v, at);
+var oneOf = (values) => (v, at) => values.includes(v) ? v : fail(at, values.map((x) => `"${x}"`).join(", ").replace(/, ([^,]*)$/, " or $1"));
+var micros = count;
+function budgetUse(v, at) {
+  const o = record(v, at);
+  return {
+    id: text(o.id, `${at}.id`),
+    scope: oneOf(SCOPES)(o.scope, `${at}.scope`),
+    period: oneOf(PERIODS)(o.period, `${at}.period`),
+    onExceed: oneOf(ON_EXCEED)(o.onExceed, `${at}.onExceed`),
+    windowStart: time(o.windowStart, `${at}.windowStart`),
+    usedUsdMicros: micros(o.usedUsdMicros, `${at}.usedUsdMicros`),
+    limitUsdMicros: nullable(micros)(o.limitUsdMicros, `${at}.limitUsdMicros`),
+    pushes: count(o.pushes, `${at}.pushes`),
+    limitPushes: nullable(count)(o.limitPushes, `${at}.limitPushes`)
+  };
+}
+function reservation(v, at) {
+  const o = record(v, at);
+  return { id: text(o.id, `${at}.id`), usdMicros: micros(o.usdMicros, `${at}.usdMicros`), expiresAt: time(o.expiresAt, `${at}.expiresAt`) };
+}
+function parseDecisionResponse(body) {
+  const o = record(body, "the answer");
+  if (!Array.isArray(o.budgets)) fail("budgets", "a list");
+  return {
+    id: text(o.id, "id"),
+    verdict: oneOf(VERDICTS)(o.verdict, "verdict"),
+    rule: nullable(text)(o.rule, "rule"),
+    explanation: text(o.explanation, "explanation"),
+    reservation: nullable(reservation)(o.reservation, "reservation"),
+    budgets: o.budgets.map((b, i) => budgetUse(b, `budgets[${i}]`))
+  };
+}
+function parseProblem(body) {
+  if (typeof body !== "object" || body === null) return void 0;
+  const { type, title: title2, status, detail } = body;
+  if (typeof type !== "string" || typeof title2 !== "string" || !Number.isInteger(status)) return void 0;
+  return { type, title: title2, status, ...typeof detail === "string" ? { detail } : {} };
+}
+
+// src/server.ts
+var SERVER_TIMEOUT_MS = 1e4;
+var RETRY_AFTER_MS = 1e3;
+var LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+function badServerUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return `server-url should be an address such as https://pushfuse.example.com, not "${raw}"`;
+  }
+  if (url.protocol === "https:" || url.protocol === "http:" && LOCAL_HOSTS.includes(url.hostname)) return void 0;
+  return "server-url should start with https://, because the run's OIDC token is sent to it";
+}
+var Unanswered = class extends Error {
+  gap;
+  constructor(gap) {
+    super(gap.detail);
+    this.gap = gap;
+  }
+};
+var unanswered = (kind, detail, retryAt2) => new Unanswered({ kind, detail, ...retryAt2 === void 0 ? {} : { retryAt: retryAt2 } });
+function failure(error) {
+  if (error instanceof DOMException && error.name === "TimeoutError") return `no answer in ${SERVER_TIMEOUT_MS / 1e3} seconds`;
+  const cause = error.cause;
+  return typeof cause?.code === "string" ? cause.code : error.message;
+}
+async function askServer({ serverUrl, env: env2, tokenless }) {
+  try {
+    const token = await oidcToken(audienceFor(serverUrl), env2, tokenless);
+    return { answer: await decisionFor(serverUrl, token, env2) };
+  } catch (error) {
+    if (error instanceof Unanswered) return { gap: error.gap };
+    return { gap: { kind: "unavailable", detail: `pushfuse could not ask the PushFuse server: ${error.message}` } };
+  }
+}
+async function oidcToken(audience, env2, tokenless) {
+  const requestUrl = env2.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = env2.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken) {
+    if (tokenless) throw unanswered("unavailable", "GitHub gives this run no OIDC token, as it gives none to pull requests from forks, so the PushFuse server could not be asked");
+    throw unanswered("forbidden", 'The job needs the permission "id-token: write" to ask the PushFuse server');
+  }
+  const url = new URL(requestUrl);
+  url.searchParams.set("audience", audience);
+  let res;
+  try {
+    res = await fetch(url, { headers: { authorization: `Bearer ${requestToken}`, accept: "application/json" }, signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+  } catch (error) {
+    throw unanswered("unavailable", `GitHub could not give an OIDC token: ${failure(error)}`);
+  }
+  const value = res.ok ? (await res.json().catch(() => void 0))?.value : void 0;
+  if (typeof value !== "string" || value === "") throw unanswered("unavailable", `GitHub could not give an OIDC token: it answered ${res.status}`);
+  console.log(`::add-mask::${value}`);
+  return value;
+}
+async function decisionFor(serverUrl, token, env2) {
+  if (!env2.GITHUB_RUN_ID) throw unanswered("unavailable", "GITHUB_RUN_ID is not set, so the PushFuse server could not be asked");
+  const url = new URL(`${serverUrl.replace(/\/+$/, "")}${DECISIONS_PATH}`);
+  const headers = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    accept: "application/json",
+    // One answer per run attempt, however often it is asked.
+    "idempotency-key": `gha-${env2.GITHUB_RUN_ID}-${env2.GITHUB_RUN_ATTEMPT || "1"}`
+  };
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt === 2;
+    let res;
+    try {
+      res = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(SERVER_TIMEOUT_MS) });
+    } catch (error) {
+      if (last) throw unanswered("unavailable", `The PushFuse server did not answer: ${failure(error)}`);
+      await sleep2(RETRY_AFTER_MS);
+      continue;
+    }
+    if (res.status >= 500 && !last) {
+      await res.body?.cancel();
+      await sleep2(RETRY_AFTER_MS);
+      continue;
+    }
+    return answerOf(res);
+  }
+}
+function retryAt(res) {
+  const seconds = res.headers.get("retry-after");
+  return seconds !== null && /^\d+$/.test(seconds.trim()) ? Date.now() + Number(seconds) * 1e3 : void 0;
+}
+async function answerOf(res) {
+  const body = await res.json().catch(() => void 0);
+  if (res.ok) {
+    try {
+      return parseDecisionResponse(body);
+    } catch (error) {
+      if (!(error instanceof ContractError)) throw error;
+      throw unanswered("unavailable", `The PushFuse server's answer does not fit version 1 of the decisions API: ${error.message}`);
+    }
+  }
+  const detail = parseProblem(body)?.detail?.slice(0, 300);
+  const said = detail ? `: ${detail}` : "";
+  if (res.status === 401 || res.status === 403) throw unanswered("forbidden", `The PushFuse server refused this run with ${res.status}${said}`);
+  if (res.status === 429) throw unanswered("rate-limited", `The PushFuse server takes no more requests for now${said}`, retryAt(res));
+  throw unanswered("unavailable", `The PushFuse server answered ${res.status}${said}`);
+}
+function serverDecision({ verdict, explanation }) {
+  if (verdict === "block" || verdict === "require-approval") return { verdict, code: "over-limit", message: `The PushFuse server stopped this run. ${explanation}` };
+  if (verdict === "warn") return { verdict, code: "budget-warning", message: explanation };
+  return { verdict, code: "within-limits", message: explanation };
+}
+var SCOPES2 = { org: "The account", repository: "This repository", branch: "This branch" };
+var PERIODS2 = { hour: "this hour", day: "today", month: "this month" };
+var pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
+function amounts(b, dollars, count2) {
+  const parts = [];
+  if (b.limitUsdMicros !== null) parts.push(usd(fromMicros(dollars)));
+  if (b.limitPushes !== null) parts.push(pushes(count2));
+  return parts.join(", ");
+}
+function serverTable(budgets) {
+  const rows = ["| PushFuse budget, in UTC | Used or held | Limit | When over |", "|---|---:|---:|---|"];
+  for (const b of budgets) {
+    const limit = amounts(b, b.limitUsdMicros ?? 0, b.limitPushes ?? 0);
+    rows.push(`| ${SCOPES2[b.scope]} ${PERIODS2[b.period]} | ${amounts(b, b.usedUsdMicros, b.pushes)} | ${limit} | ${b.onExceed === "block" ? "stops the build" : "warns"} |`);
+  }
+  return rows.join("\n");
+}
+
 // src/action.ts
 var DEFAULT_LABEL = "pushfuse-override";
 var env = process.env;
@@ -7940,6 +8130,12 @@ function readInputs() {
     failurePolicy: policy,
     overrideLabel: input("override-label")
   };
+}
+function readServerUrl() {
+  const url = input("server-url");
+  const bad = url ? badServerUrl(url) : void 0;
+  if (bad) throw new ConfigError(bad);
+  return url;
 }
 function tightest(a, b) {
   return {
@@ -8007,29 +8203,43 @@ function table(result, publicRepo) {
 function title({ verdict, code }) {
   if (code === "settings") return "pushfuse settings";
   if (code === "over-limit") return "Fuse blown";
+  if (code === "budget-warning") return "Over a budget that warns";
   if (verdict === "block") return "Stopped: pushfuse could not check";
   return verdict === "warn" ? "Fuse not fully checked" : "Fuse holds";
 }
 function annotation({ verdict, code, message }, label) {
-  const text = escape(message);
-  if (code === "settings") return `::error title=pushfuse settings::${text}`;
-  if (code === "over-limit") return `::error title=Fuse blown::${text}`;
-  if (verdict === "block") return `::error title=pushfuse could not check::${text}`;
-  if (verdict === "warn") return `::warning title=pushfuse could not check::${text}`;
+  const text2 = escape(message);
+  if (code === "settings") return `::error title=pushfuse settings::${text2}`;
+  if (code === "over-limit") return `::error title=Fuse blown::${text2}`;
+  if (verdict === "block") return `::error title=pushfuse could not check::${text2}`;
+  if (code === "budget-warning") return `::warning title=pushfuse budget::${text2}`;
+  if (verdict === "warn") return `::warning title=pushfuse could not check::${text2}`;
   if (code === "override") return `::warning title=pushfuse::${escape(`${message} The "${label}" label stops counting ${OVERRIDE_HOURS} hours after it was added.`)}`;
   return "Fuse holds.";
 }
-function report(decision, result, publicRepo, notes, label) {
+function serverPart(server, decision) {
+  if ("gap" in server) {
+    const { detail } = server.gap;
+    return decision.message.startsWith(detail) ? [] : [`It could not be asked. ${/[.!?]$/.test(detail) ? detail : `${detail}.`}`];
+  }
+  const { explanation, budgets } = server.answer;
+  const parts = decision.message.includes(explanation) ? [] : [explanation];
+  if (budgets.length) parts.push(serverTable(budgets));
+  return parts;
+}
+function report(decision, result, publicRepo, notes, label, server) {
   const { verdict, code, message } = decision;
   const parts = [`### ${title(decision)}`];
   if (code !== "within-limits") parts.push(message);
   if (result) parts.push(table(result, publicRepo));
   if (result && showsDollars(result, publicRepo)) parts.push(sourceNote("measured"));
   if (result?.partial && result.partial !== result.gap?.detail) parts.push(result.partial);
+  const said = server ? serverPart(server, decision) : [];
+  if (said.length) parts.push("#### PushFuse server", ...said);
   parts.push(...notes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${parts.join("\n\n")}
 `);
-  const partial = !result || !!result.partial;
+  const partial = !result || !!result.partial || server !== void 0 && "gap" in server;
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `blown=${code === "over-limit"}
 partial=${partial}
 decision=${verdict}
@@ -8046,9 +8256,11 @@ function failureGap(error) {
 }
 async function main() {
   const wanted = readInputs();
+  const serverUrl = readServerUrl();
   let policy = stricter(wanted.failurePolicy, DEFAULT_FAILURE_POLICY);
   let label = wanted.overrideLabel === "" ? "" : DEFAULT_LABEL;
   let publicRepo = false;
+  let tokenless = false;
   let result;
   let decision;
   const notes = [];
@@ -8059,6 +8271,7 @@ async function main() {
     publicRepo = event.repository?.private === false;
     const slug = env.GITHUB_REPOSITORY;
     const gh = new GitHub(slug, input("token"));
+    tokenless = !!pr && env.GITHUB_EVENT_NAME !== "pull_request_target" && pr.head.repo?.full_name !== slug || env.GITHUB_ACTOR === "dependabot[bot]";
     const file = await gh.file(CONFIG_FILE);
     const config = file === void 0 ? DEFAULTS : parseConfig(file);
     const { settings, notUsed } = await settle(gh, config, wanted, defaultBranch, !!pr);
@@ -8090,7 +8303,12 @@ async function main() {
     if (e instanceof ConfigError) throw e;
     decision = decide({ gap: failureGap(e), canOverride: false }, policy);
   }
-  report(decision, result, publicRepo, notes, label);
+  let server;
+  if (serverUrl && (decision.verdict === "allow" || decision.verdict === "warn")) {
+    server = await askServer({ serverUrl, env, tokenless });
+    decision = stricterDecision(decision, "answer" in server ? serverDecision(server.answer) : decide({ gap: server.gap, canOverride: false }, policy));
+  }
+  report(decision, result, publicRepo, notes, label, server);
 }
 try {
   await main();

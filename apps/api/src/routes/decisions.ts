@@ -9,6 +9,8 @@ import { askerFor } from '../tenants.ts';
 
 /** Printable ASCII without spaces, short enough to index. */
 const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,255}$/;
+/** The action's keys, which name the run attempt they are for. */
+const ACTION_KEY = /^gha-(\d+)-(\d+)$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The run behind the request, from its OIDC token. */
@@ -60,6 +62,11 @@ export async function decisions(app: FastifyInstance, { db, tokens, now }: Servi
     const key = request.headers['idempotency-key'];
     if (typeof key !== 'string' || !IDEMPOTENCY_KEY.test(key)) {
       throw new HttpProblem(400, 'Bad Request', 'Send an Idempotency-Key header, the same for every ask of one run attempt, such as gha-<run id>-<run attempt>.');
+    }
+    // A run that took the key of a run yet to ask would get that run refused, so a key may name only its own run.
+    const [, runId, attempt] = ACTION_KEY.exec(key) ?? [];
+    if (runId !== undefined && (runId !== String(run.runId) || attempt !== String(run.runAttempt))) {
+      throw new HttpProblem(422, 'Unprocessable Content', `This Idempotency-Key names run ${runId}, attempt ${attempt}, and this run is ${run.runId}, attempt ${run.runAttempt}.`);
     }
     const body = decisionRequest(request.body);
     const asker = await askerFor(db, run);

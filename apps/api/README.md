@@ -115,7 +115,7 @@ The answer names the budget that decided, as `budget:<id>`, explains itself in a
 }
 ```
 
-A run attempt gets one answer. Asking again, from another job of the run or with another key, returns the first answer with `Idempotent-Replayed: true` and holds nothing more. A key that another run used is refused with 422.
+A run attempt gets one answer. Asking again, from another job of the run or with another key, returns the first answer with `Idempotent-Replayed: true` and holds nothing more. A key that another run used is refused with 422, and so is a key of the action's form, `gha-<run id>-<run attempt>`, that names another run, so that no run can take the key of one that has yet to ask.
 
 | Status | When |
 |---|---|
@@ -123,7 +123,7 @@ A run attempt gets one answer. Asking again, from another job of the run or with
 | 400 | No `Idempotency-Key`, or a body that does not fit version 1 of the contract |
 | 401 | No token, or one that is forged, expired, or made for another audience |
 | 403 | The App is not installed on the repository, was uninstalled, or is suspended |
-| 422 | The `Idempotency-Key` belongs to another run |
+| 422 | The `Idempotency-Key` belongs to another run, or names one |
 | 503 | GitHub's signing keys could not be fetched; `Retry-After` says when to try again |
 
 ### What happens to a reservation

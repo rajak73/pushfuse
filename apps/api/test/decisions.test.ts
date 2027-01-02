@@ -139,14 +139,23 @@ test('a run attempt gets one answer and holds once, however often and however it
   const burst = await Promise.all(Array.from({ length: 10 }, () => ask(app, { runId: 7002 }, { estimate: 100_000 })));
   assert.equal(new Set(burst.map((res) => res.json().id)).size, 1);
 
-  const reused = await ask(app, { runId: 7003 }, { key: 'gha-7001-1' });
+  // A key of another form is the caller's to choose, and one that another run used is refused.
+  assert.equal((await ask(app, { runId: 7003 }, { key: 'deploy', estimate: 100_000 })).statusCode, 200);
+  const reused = await ask(app, { runId: 7004 }, { key: 'deploy' });
   assert.equal(reused.statusCode, 422);
   assert.match(reused.json().detail, /used by another run/);
+  // A key in the action's form names its run attempt, so no run can take the key of one that has yet to ask.
+  for (const key of ['gha-7005-1', 'gha-7004-2']) {
+    const taken = await ask(app, { runId: 7004 }, { key });
+    assert.equal(taken.statusCode, 422);
+    assert.equal(taken.json().detail, `This Idempotency-Key names run ${key.split('-')[1]}, attempt ${key.split('-')[2]}, and this run is 7004, attempt 1.`);
+  }
+  assert.equal((await ask(app, { runId: 7005 }, { estimate: 100_000 })).statusCode, 200);
 
-  assert.equal(await db.reservation.count(), 2);
+  assert.equal(await db.reservation.count(), 4);
   const window = await db.budgetWindow.findFirstOrThrow();
-  assert.equal(window.usedUsdMicros, 200_000n);
-  assert.equal(window.pushes, 1, 'both runs are for the same push');
+  assert.equal(window.usedUsdMicros, 400_000n);
+  assert.equal(window.pushes, 1, 'the runs are for the same push');
 });
 
 test('a run that would pass a blocking budget is stopped, and holds nothing', async (t) => {

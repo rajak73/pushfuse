@@ -22,6 +22,6 @@ jobs:
           mkdir /tmp/p
           cp apps/api/src/auth/oidc.ts .github/probe/check.ts /tmp/p/
           cd /tmp/p
-          npm init -y >/dev/null
+          npm init -y >/dev/null && npm pkg set type=module
           npm i --no-audit --no-fund --loglevel=error jose@6.3.1 >/dev/null
           node check.ts

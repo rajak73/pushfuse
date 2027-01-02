@@ -21,7 +21,7 @@ inputs:
     description: What to do when GitHub cannot give the whole history. "auto" stops the build when the rate limit is used up or the token lacks a permission, and warns when GitHub is failing or the history is incomplete. "open" always warns. "closed" always stops.
     default: auto
   server-url:
-    description: A PushFuse server to ask as well, such as https://pushfuse.example.com, for budgets that span the whole account. It can only make the decision stricter. The job needs "id-token: write". Empty unless set, and then the action sends nothing anywhere but to GitHub.
+    description: 'A PushFuse server to ask as well, such as https://pushfuse.example.com, for budgets that span the whole account. It can only make the decision stricter. The job needs the permission "id-token: write". Empty unless set, and then the action sends nothing anywhere but to GitHub.'
   override-label:
     description: A pull request with this label is let past its branch limits, never the one for the repository, when a person with write access added it in the last 24 hours. Leave empty to turn this off.
     default: pushfuse-override

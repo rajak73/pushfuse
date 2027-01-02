@@ -25,6 +25,12 @@ export function isRetryable(error: unknown): boolean {
   return typeof cause?.originalCode === 'string' && GAVE_UP.has(cause.originalCode);
 }
 
+/**
+ * No transaction could start within maxWait, or one ran past its timeout: as when every connection stays busy while
+ * many runs of one account wait in turn for the same window. Nothing of it was kept, so the request can be made again.
+ */
+export const isBusy = (error: unknown): boolean => error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028';
+
 /** Run a transaction again when Postgres gave up on it, a few times, as Postgres expects the client to. */
 export async function retrying<T>(work: () => Promise<T>, attempts = 3): Promise<T> {
   for (let attempt = 1; ; attempt++) {

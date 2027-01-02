@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { releasePath } from '@pushfuse/core/api';
 import type { FastifyInstance } from 'fastify';
 import { type Db, createDb } from '../src/db.ts';
-import { budget, decision, setup } from './asking.ts';
+import { budget, decision, setup, untilAnswered } from './asking.ts';
 import { type RunClaims, runToken } from './oidc.ts';
 
 const PARALLEL = 50;
@@ -13,8 +13,8 @@ const sha = (i: number): string => i.toString(16).padStart(40, '0');
 const runs = (make: (i: number) => RunClaims): RunClaims[] => Array.from({ length: PARALLEL }, (_, i) => make(i));
 const count = <T>(items: T[], pick: (item: T) => boolean): number => items.filter(pick).length;
 
-const release = async (app: FastifyInstance, run: RunClaims, id: string) =>
-  app.inject({ method: 'POST', url: releasePath(id), headers: { authorization: `Bearer ${await runToken(run)}` } });
+const release = (app: FastifyInstance, run: RunClaims, id: string) =>
+  untilAnswered(async () => app.inject({ method: 'POST', url: releasePath(id), headers: { authorization: `Bearer ${await runToken(run)}` } }));
 
 /**
  * In every window, a push counts once while a run of it still holds the window, and not at all once none does:

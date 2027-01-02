@@ -1,6 +1,7 @@
 /** Asking the server for decisions as the action does, against a test app with the App installed. */
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { type DecisionResponse, parseDecisionResponse } from '@pushfuse/core/api';
 import type { FastifyInstance } from 'fastify';
 import { type NewBudget, addBudget } from '../src/budgets/admin.ts';
@@ -34,9 +35,21 @@ export async function ask(app: FastifyInstance, run: RunClaims = {}, { key, esti
   });
 }
 
+/**
+ * Make a request until the server is not too busy to answer it, as a run does: a test that sends many at once on a
+ * loaded machine can find every connection busy for longer than the server waits for one.
+ */
+export async function untilAnswered<T extends { statusCode: number; headers: Record<string, unknown> }>(request: () => Promise<T>): Promise<T> {
+  for (let tries = 1; ; tries++) {
+    const res = await request();
+    if (res.statusCode !== 503 || res.headers['retry-after'] === undefined || tries === 10) return res;
+    await sleep(Number(res.headers['retry-after']) * 1000);
+  }
+}
+
 /** The answer, checked against the contract the action parses it with. */
 export async function decision(app: FastifyInstance, run: RunClaims = {}, options: Ask = {}): Promise<DecisionResponse> {
-  const res = await ask(app, run, options);
+  const res = await untilAnswered(() => ask(app, run, options));
   assert.equal(res.statusCode, 200, res.body);
   return parseDecisionResponse(res.json());
 }

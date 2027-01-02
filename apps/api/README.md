@@ -124,7 +124,7 @@ A run attempt gets one answer. Asking again, from another job of the run or with
 | 401 | No token, or one that is forged, expired, or made for another audience |
 | 403 | The App is not installed on the repository, was uninstalled, or is suspended |
 | 422 | The `Idempotency-Key` belongs to another run, or names one |
-| 503 | GitHub's signing keys could not be fetched; `Retry-After` says when to try again |
+| 503 | GitHub's signing keys could not be fetched, or every connection stayed busy for too long, as when very many runs of one account ask at once. Nothing was kept, and `Retry-After` says when to ask again |
 
 ### What happens to a reservation
 
@@ -135,7 +135,7 @@ A run attempt gets one answer. Asking again, from another job of the run or with
 
 ### Concurrency and tenants
 
-Two decisions never both take the last of a limit: the tests run 50 at once against push limits, dollar limits, several budgets together, and two servers on separate connection pools, and none is ever passed. Runs of one push that ask and give back at the same time agree on which of them counts the push, so it is never counted twice or lost. Decisions on the same window wait for each other for a few milliseconds, so one busy window admits tens of runs a second; decisions on different windows do not wait.
+Two decisions never both take the last of a limit: the tests run 50 at once against push limits, dollar limits, several budgets together, and two servers on separate connection pools, and none is ever passed. Runs of one push that ask and give back at the same time agree on which of them counts the push, so it is never counted twice or lost. Decisions on the same window wait for each other for a few milliseconds, so one busy window admits tens of runs a second; decisions on different windows do not wait. A decision that cannot start within 10 seconds, because every connection is busy with runs that wait their turn, is answered 503 with nothing kept. The action then asks once more, and after that its `failure-policy` decides.
 
 A decision counts only in the budgets of the account and repository the token names, and a reservation id from a request is looked up only among the reservations of the run the token names; the tests try to read and release across accounts and across runs. Postgres row-level security as a second layer was considered for this phase and left for the dashboard, which is the first part of the server that takes an account from the caller; every table already carries `org_id` for it.
 

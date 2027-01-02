@@ -1,0 +1,10 @@
+name: pushfuse
+# The extended suite, as pushfuse handles the job's tokens and the server verifies OIDC tokens and webhooks.
+queries:
+  - uses: security-extended
+# Built or generated code is analysed where it is written: dist and docs/check/app.js are bundles of src and packages,
+# and the Prisma client in apps/api/src/generated is generated and not committed.
+paths-ignore:
+  - dist
+  - docs/check/app.js
+  - apps/api/src/generated

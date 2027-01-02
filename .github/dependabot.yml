@@ -1,0 +1,36 @@
+# Each week, a pull request for what has a newer version: the npm packages of the whole workspace, from the root
+# lockfile, and the actions that the workflows use. The CLI and the action have no runtime dependencies, so these are
+# the build, the tests and the server. An update of esbuild, which writes the bundles, or of yaml, which they hold,
+# passes CI only once `npm run build` has been run and the new dist committed.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # A release is proposed only once it has been out for a week, so that one that is pulled never reaches the lockfile.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      # Prisma's packages are pinned to one version and move together.
+      prisma:
+        patterns: ['prisma', '@prisma/*']
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # The types of the oldest Node that package.json supports, so that code using a newer API fails to typecheck.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']

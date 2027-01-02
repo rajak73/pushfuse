@@ -7,6 +7,13 @@ export type Tx = Prisma.TransactionClient;
 
 export const createDb = (databaseUrl: string): Db => new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
 
+/**
+ * For the transactions of a request. When many runs of one push ask or give back at once, each waits in turn for
+ * the same locks and holds a connection while it waits, so the others may wait longer than Prisma's 2 seconds for
+ * a connection of their own.
+ */
+export const REQUEST_TRANSACTION = { maxWait: 10_000, timeout: 20_000 } as const;
+
 /** Postgres gave up on the transaction so that another could go on: a deadlock or a serialization failure. */
 const GAVE_UP = new Set(['40P01', '40001']);
 

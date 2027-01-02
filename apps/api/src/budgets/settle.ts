@@ -1,4 +1,4 @@
-import { type Db, type Tx, retrying } from '../db.ts';
+import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import { HttpProblem } from '../problem.ts';
 import { lockPush } from './decide.ts';
 
@@ -71,7 +71,7 @@ export const release = (db: Db, reservationId: string, by: Releaser): Promise<vo
       if (reservation.status === 'released') return;
       if (reservation.status === 'committed') throw new HttpProblem(409, 'Conflict', 'The run already finished, so what it cost stays counted.');
       await giveBack(tx, reservation.id);
-    }),
+    }, REQUEST_TRANSACTION),
   );
 
 async function giveBack(tx: Tx, reservationId: string): Promise<void> {

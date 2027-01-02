@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { BudgetUse, DecisionResponse } from '@pushfuse/core/api';
 import { fromMicros, usd } from '@pushfuse/core/money';
 import type { RunIdentity } from '../auth/oidc.ts';
-import { type Db, type Tx, retrying } from '../db.ts';
+import { type Db, REQUEST_TRANSACTION, type Tx, retrying } from '../db.ts';
 import type { Budget } from '../generated/prisma/client.ts';
 import { HttpProblem } from '../problem.ts';
 import { periodAdjective, windowStart } from './windows.ts';
@@ -51,7 +51,7 @@ interface Counter {
  * many runs ask at once, the ones that fit get through and the rest are refused: a limit is never passed.
  */
 export const decide = (db: Db, asker: Asker, input: DecisionInput): Promise<Decided> =>
-  retrying(() => db.$transaction((tx) => decideIn(tx, asker, input), { maxWait: 10_000, timeout: 20_000 }));
+  retrying(() => db.$transaction((tx) => decideIn(tx, asker, input), REQUEST_TRANSACTION));
 
 async function decideIn(tx: Tx, asker: Asker, input: DecisionInput): Promise<Decided> {
   const { run } = asker;

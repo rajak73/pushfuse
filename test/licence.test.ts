@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { type BuildOptions, type Metafile, build } from 'esbuild';
@@ -19,7 +20,10 @@ test('the CLI, the action and the page are built from MIT code only', async () =
   }
 });
 
-test('the build stops when code from apps/ would end up in an MIT bundle', async () => {
+// The archives GitHub makes of a tag leave apps/ out, so a copy made from one has nothing here to keep out.
+const withoutApps = existsSync(resolve(ROOT, 'apps/api/src/config.ts')) ? false : 'apps/ is not in this copy, as in the archives GitHub makes';
+
+test('the build stops when code from apps/ would end up in an MIT bundle', { skip: withoutApps }, async () => {
   const leaked = await metafile({
     stdin: { contents: "import { loadConfig } from './apps/api/src/config.ts'; console.log(loadConfig);", resolveDir: ROOT, loader: 'ts' },
     platform: 'node',

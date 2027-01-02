@@ -78,36 +78,44 @@ What to do instead:
 
 Agents that work side by side in git worktrees share one budget.
 
-### How pushfuse tells an agent from a person
+### Which agent a push is for
 
-The hook checks the shell's environment for these variables (the first one set wins):
+With each push it counts, the hook records which agent the push is for and what shows it: the shell's environment, the branch name, and the addresses in the commits the push brings in, of their authors and in their `Co-authored-by:` trailers. A commit that a branch of a remote already has, such as one a merge takes from `main`, is not read again. pushfuse never guesses. When nothing shows one agent, it says `unknown`. It never names a person, and it keeps no person's name or address. [docs/agents.md](docs/agents.md) lists the agents pushfuse knows and how it decides.
 
-| Environment variable | Name |
-|---|---|
-| `CLAUDECODE` | `claude-code` |
-| `CURSOR_AGENT` | `cursor` |
-| `CODEX_THREAD_ID` | `codex` |
-| `CODEX_SANDBOX` | `codex` |
-| `CODEX_CI` | `codex` |
-| `GEMINI_CLI` | `gemini-cli` |
-| `OPENCODE` | `opencode` |
-| `PUSHFUSE_AGENT` | `agent` |
+`pushfuse status` shows each answer with its evidence:
 
-To mark any other coding tool as an agent, set `PUSHFUSE_AGENT=1` in the environment it runs commands in, for example:
-
-```sh
-PUSHFUSE_AGENT=1 my-agent
+```
+Who pushed, and what shows it:
+  3 pushes  claude, likely: the shell has CLAUDECODE set and a commit is co-authored by noreply@anthropic.com.
+  1 push    unknown: nothing points to an agent.
 ```
 
-When an agent is detected, three things change:
+How the hook treats a push depends only on the shell, because only the shell tells who will read what pushfuse prints. These variables mark a shell as an agent's:
 
-- `only-agents: true` applies — pushes from a shell without any of these variables skip the hook check.
+| Environment variable | Agent |
+|---|---|
+| `CLAUDECODE` | `claude` |
+| `CURSOR_AGENT` | `cursor` |
+| `CODEX_THREAD_ID`, `CODEX_SANDBOX`, `CODEX_CI` | `codex` |
+| `GEMINI_CLI` | `gemini` |
+| `OPENCODE` | `opencode` |
+| `PUSHFUSE_AGENT` | the name it is set to |
+
+To mark any other coding tool as an agent, set `PUSHFUSE_AGENT` in the environment it runs commands in, to the agent's name, or to `1` when it has none. Give it the name of an agent, never a person's:
+
+```sh
+PUSHFUSE_AGENT=nightly-fixer my-agent
+```
+
+Any of these set to `0`, `false`, `no` or `off` counts as not set. `PUSHFUSE_AGENT=0` does not clear the others.
+
+In an agent's shell, three things change:
+
+- `only-agents: true` applies — pushes from any other shell skip the hook check.
 - `pushfuse reset` refuses to run (exit 2) and tells the agent to ask the person in charge.
 - The blown-fuse message tells the agent to stop and ask the person it works for, instead of telling the user to run `pushfuse reset`.
 
-Each counted push also records who made it, the agent's name or `person`, and `pushfuse status` lists them for each branch over the last 24 hours.
-
-This is only a hint read from the environment, not a security check. The GitHub Action does not use it — it counts every workflow run.
+All of this is only a hint, not a security check: an agent can clear a variable or choose another branch name. The GitHub Action does not read the shell — it counts every workflow run.
 
 ### The action catches what the hook can't
 

@@ -18,6 +18,8 @@ GitHub decides who started a run, so those accounts are confirmed evidence. An a
 
 GitHub also says who opened a pull request, but anyone who may push to its branch starts runs on it, so its author is only likely. Anyone who commits or pushes can write a commit's address, a trailer, a branch name or a variable, so those are only likely too.
 
+From a push, the hook reads the commits the push brings in: those on no branch of any remote the clone knows, and not on the branch's tip at the remote. A commit that a merge, a rebase or a fork takes from a remote's branch was brought in by an earlier push, so it is not read again.
+
 The evidence never holds a person's name or address. From a commit, pushfuse reads only the address, and keeps it only when it is an agent's. A trailer line with more than one address names no one, since one of them could be a person's. A value with a space, a control character or a character that changes how text shows, such as one that turns it around, is not read, so no value can pass for more than one piece of evidence or show as something else.
 
 ## How the answer is reached

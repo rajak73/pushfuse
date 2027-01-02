@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { UNKNOWN, describe, label, phrases } from '@pushfuse/core/attribution';
 import { usd } from '@pushfuse/core/money';
 import { PRICE_LIST } from '@pushfuse/core/pricing';
 import { basis, sourceNote } from '@pushfuse/core/sources';
@@ -14,8 +15,8 @@ import { fixRepo } from './fix.ts';
 import { defaultBranch, originSlug, parseSlug, pushScenario, repoRoot, stateDir, tryGit } from './git.ts';
 import { type Account, GitHub, GitHubError, findToken, learnDurations } from './github.ts';
 import { guardRepo } from './guard.ts';
-import { arm, checkPush, detectAgent, disarm } from './hook.ts';
-import { Ledger, withinHour } from './ledger.ts';
+import { arm, checkPush, disarm, shellAgent } from './hook.ts';
+import { Ledger, type PushEntry, attributionOf, olderAgent, withinHour } from './ledger.ts';
 import { LONGEST_JOB_MS, MAX_RECONCILE_DAYS, type Period, type UsageRow, lastFullDays, monthsOf, readUsage, reconcile } from './reconcile.ts';
 import { type RemoteRepo, fetchRepo, readSlug } from './remote.ts';
 import { loadRepo } from './repo.ts';
@@ -365,24 +366,41 @@ function runStatus(): void {
     print('No pushes counted in the last 24 hours.');
     return;
   }
+  const who = new Map(recent.map((e) => [e, whoPushed(e)]));
   const rows = [...Map.groupBy(recent, (e) => e.branch)].map(([branch, list]) => [
     clip(branch, 40),
     `${list.filter((e) => withinHour(e, now)).length} in the last hour`,
     `${list.length} in 24 hours`,
     usd(list.reduce((s, e) => s + e.usd, 0)),
-    [...new Set(list.map((e) => e.by))].join(', '),
+    [...new Set(list.map((e) => who.get(e)!.label))].join('; '),
   ]);
   print(table(rows));
+  print('\nWho pushed, and what shows it:');
+  const groups = [...Map.groupBy(recent, (e) => who.get(e)!.text)];
+  const width = Math.max(...groups.map(([, list]) => String(list.length).length));
+  for (const [text, list] of groups) print(`  ${String(list.length).padStart(width)} ${list.length === 1 ? 'push  ' : 'pushes'}  ${text}`);
   print(`\nTotal: ${bold(usd(recent.reduce((s, e) => s + e.usd, 0)))} of ${usd(limits.usdPerDay)}, estimated.`);
   // A push checked before price lists had versions names none, and counts as older too.
   const older = recent.filter((e) => e.prices !== PRICE_LIST.version).length;
   if (older) print(dim(`${older} of these pushes ${older === 1 ? 'was' : 'were'} estimated with an earlier price list.`));
 }
 
+/** Which agent a counted push was for: a label for the table, and the whole answer with its evidence. */
+function whoPushed(e: PushEntry): { label: string; text: string } {
+  const a = attributionOf(e);
+  if (a) return { label: label(a), text: describe(a) };
+  const older = olderAgent(e);
+  const name = older ?? 'no agent';
+  const found = older === undefined ? 'none' : older === UNKNOWN ? 'an agent with no name' : 'it';
+  return { label: `${name}, no evidence`, text: `${name}, no evidence: counted by pushfuse 1.3 or earlier, which found ${found} in the shell's variables and kept no evidence.` };
+}
+
 async function runReset(): Promise<void> {
   needGit();
-  const agent = detectAgent(process.env);
-  if (agent) throw new UserError(`"reset" is for the person in charge, and this shell belongs to an agent (${agent}). Ask them to run it.`);
+  const shell = shellAgent(process.env);
+  if (shell) {
+    throw new UserError(`"reset" is for the person in charge, and this shell belongs to an agent (${label(shell)}: ${phrases(shell.evidence)}). Ask them to run it.`);
+  }
   const l = ledger();
   await l.locked(() => l.append({ type: 'reset', at: Date.now() }));
   print(green('Fuse reset.') + ' The count starts again from zero.');

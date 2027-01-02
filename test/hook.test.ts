@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
+import { UNKNOWN } from '@pushfuse/core/attribution';
 import { PRICE_LIST } from '@pushfuse/core/pricing';
 import { parseConfig } from '../src/config.ts';
 import { parseRefs } from '../src/hook.ts';
@@ -11,6 +12,20 @@ import { cleanEnv, cli, gitRepo, run } from './helpers.ts';
 const WORKFLOW = `on: { push: { paths-ignore: ['docs/**'] } }
 jobs: { t: { runs-on: ubuntu-latest, steps: [] } }
 `;
+const CLAUDE_TRAILER = 'Co-Authored-By: Claude <noreply@anthropic.com>';
+
+interface Counted {
+  branch: string;
+  by: string;
+  agent: { evidence: { value: string }[] };
+}
+const ledgerOf = (work: string): Counted[] =>
+  readFileSync(join(work, '.git', 'pushfuse', 'ledger.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+/** Each counted push as its branch, its agent and the values of its evidence. */
+const agents = (work: string): [string, string, string[]][] => ledgerOf(work).map((e) => [e.branch, e.by, e.agent.evidence.map((x) => x.value)]);
 
 async function armed(t: TestContext, limits: string) {
   const repo = gitRepo(t, { '.github/workflows/ci.yml': WORKFLOW, '.pushfuse.yml': limits });
@@ -18,13 +33,13 @@ async function armed(t: TestContext, limits: string) {
   assert.equal(arm.code, 0, arm.err);
   repo.git('switch', '-q', '-c', 'feature/x');
   let n = 0;
-  const commitAndPush = (env: NodeJS.ProcessEnv = {}, file = 'a.txt', cwd = repo.work) => {
+  const commitAndPush = (env: NodeJS.ProcessEnv = {}, file = 'a.txt', cwd = repo.work, message?: string) => {
     writeFileSync(join(cwd, file.replace('docs/', '')), String(++n));
     if (file.startsWith('docs/')) {
       execFileSync('sh', ['-c', `mkdir -p docs && mv ${file.replace('docs/', '')} ${file}`], { cwd });
     }
     execFileSync('git', ['add', '-A'], { cwd, env: cleanEnv() });
-    execFileSync('git', ['commit', '-q', '-m', `change ${n}`], { cwd, env: cleanEnv() });
+    execFileSync('git', ['commit', '-q', '-m', message ?? `change ${n}`], { cwd, env: cleanEnv() });
     return run('git', ['push', 'origin', 'HEAD'], cwd, env);
   };
   return { ...repo, commitAndPush };
@@ -46,7 +61,7 @@ test('lets pushes through until the limit, then stops them before they reach the
 
   const refused = await cli(['reset'], work, { CLAUDECODE: '1' });
   assert.equal(refused.code, 2);
-  assert.match(refused.err, /claude-code/);
+  assert.match(refused.err, /belongs to an agent \(claude, likely: the shell has CLAUDECODE set\)\. Ask them to run it\./);
   assert.equal((await cli(['reset'], work)).code, 0);
   assert.equal((await run('git', ['push', 'origin', 'HEAD'], work)).code, 0);
   assert.match((await cli(['status'], work)).out, /feature\/x +1 in the last hour/);
@@ -79,6 +94,108 @@ test('says its dollars are estimated, and stores the price list it used', async 
   appendFileSync(ledger, `${JSON.stringify({ ...entry, sha: 'old', prices: undefined })}\n`);
   const status = await cli(['status'], work);
   assert.match(status.out, /estimated\.\n1 of these pushes was estimated with an earlier price list\.\n$/);
+});
+
+test('records which agent each push is for and what shows it, from the commits it adds, and never a person', async (t) => {
+  const { work, git, commitAndPush } = await armed(t, '');
+  git('switch', '-q', '-c', 'claude/x');
+  assert.equal((await commitAndPush({ CLAUDECODE: '1' }, 'a.txt', work, `Fix it\n\n${CLAUDE_TRAILER}`)).code, 0);
+  // The next push to the branch, and a branch started from it, add one commit each: the one the remote has is not read again.
+  assert.equal((await commitAndPush()).code, 0);
+  git('switch', '-q', '-c', 'feature/y');
+  assert.equal((await commitAndPush()).code, 0);
+
+  const path = join(work, '.git', 'pushfuse', 'ledger.jsonl');
+  const text = readFileSync(path, 'utf8');
+  // The commits' author is a person, whose name and address are never kept.
+  assert.doesNotMatch(text, /test@example\.com|"Test/);
+  const entries = text.trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(entries.map((e) => e.by), ['claude', 'claude', UNKNOWN]);
+  assert.deepEqual(entries.map((e) => e.agent.evidence.map((x: { value: string }) => x.value)), [['claude/x', 'CLAUDECODE', 'noreply@anthropic.com'], ['claude/x'], []]);
+  const person = entries[2];
+
+  // A push counted by pushfuse 1.3, which kept no evidence, and a line edited to claim an account, which a push cannot show.
+  appendFileSync(path, `${JSON.stringify({ ...person, sha: 'old', agent: undefined, by: 'claude-code' })}\n`);
+  const forged = { agent: 'copilot', confidence: 'confirmed', evidence: [{ kind: 'actor', value: 'Copilot', agent: 'copilot', strength: 'confirmed' }] };
+  appendFileSync(path, `${JSON.stringify({ ...person, sha: 'forged', agent: forged, by: 'copilot' })}\n`);
+  const status = (await cli(['status'], work)).out;
+  assert.match(status, /claude\/x +2 in the last hour .* claude, likely\n/);
+  assert.match(status, /feature\/y +3 in the last hour .* unknown; claude, no evidence\n/);
+  assert.match(status, /\n {2}1 push {4}claude, likely: the branch is claude\/x, the shell has CLAUDECODE set, and a commit is co-authored by noreply@anthropic\.com\.\n/);
+  assert.match(status, /\n {2}1 push {4}claude, likely: the branch is claude\/x\.\n/);
+  assert.match(status, /\n {2}2 pushes {2}unknown: nothing points to an agent\.\n/);
+  assert.match(status, /\n {2}1 push {4}claude, no evidence: counted by pushfuse 1\.3 or earlier, which found it in the shell's variables and kept no evidence\.\n/);
+});
+
+test('reads only the commits a push brings in, and none that a branch of any remote has, as after a merge, a rebase or a fork', async (t) => {
+  const { work, git, commitAndPush } = await armed(t, '');
+  assert.equal((await commitAndPush({}, 'x.txt')).code, 0);
+  // Someone's push to main brings in a commit of Claude's.
+  git('switch', '-q', 'main');
+  assert.equal((await commitAndPush({}, 'a.txt', work, `Fix it\n\n${CLAUDE_TRAILER}`)).code, 0);
+  // A person merges main into their branch, and another rebases theirs onto it.
+  git('switch', '-q', 'feature/x');
+  git('merge', '-q', '--no-edit', 'main');
+  assert.equal((await run('git', ['push', 'origin', 'HEAD'], work)).code, 0);
+  git('switch', '-q', '-c', 'feature/r', 'main~1');
+  assert.equal((await commitAndPush({}, 'r.txt')).code, 0);
+  git('rebase', '-q', 'main');
+  assert.equal((await run('git', ['push', '-f', 'origin', 'HEAD'], work)).code, 0);
+  // A fork's branch, started from the main of the repository it was made from, which has a commit of Cursor's.
+  const upstream = join(work, '..', 'upstream.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', upstream], { env: cleanEnv() });
+  git('remote', 'add', 'upstream', upstream);
+  git('switch', '-q', '-c', 'up', 'main');
+  writeFileSync(join(work, 'u.txt'), 'u');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'Up\n\nCo-authored-by: Cursor <cursoragent@cursor.com>');
+  git('-c', 'core.hooksPath=/dev/null', 'push', '-q', 'upstream', 'HEAD:refs/heads/main');
+  git('fetch', '-q', 'upstream');
+  assert.equal((await commitAndPush({}, 'f.txt')).code, 0);
+  assert.deepEqual(agents(work), [
+    ['feature/x', UNKNOWN, []],
+    ['main', 'claude', ['noreply@anthropic.com']],
+    ['feature/x', UNKNOWN, []],
+    ['feature/r', UNKNOWN, []],
+    ['feature/r', UNKNOWN, []],
+    ['up', UNKNOWN, []],
+  ]);
+});
+
+test('a push to a URL reads the commits on no branch of a remote, and none when this clone knows no remote branch at all', async (t) => {
+  const { work, git, commitAndPush } = await armed(t, '');
+  assert.equal((await commitAndPush({}, 'a.txt', work, `Fix it\n\n${CLAUDE_TRAILER}`)).code, 0);
+  writeFileSync(join(work, 'b.txt'), 'b');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'More\n\nCo-authored-by: Cursor <cursoragent@cursor.com>');
+  const url = join(work, '..', 'remote.git');
+  assert.equal((await run('git', ['push', url, 'HEAD:refs/heads/z'], work)).code, 0);
+  // With nothing to compare with, nothing tells which commits are new.
+  for (const ref of git('for-each-ref', '--format=%(refname)', 'refs/remotes/').split('\n').filter(Boolean)) git('update-ref', '-d', ref);
+  assert.equal((await run('git', ['push', url, 'HEAD:refs/heads/w'], work)).code, 0);
+  assert.deepEqual(agents(work), [
+    ['feature/x', 'claude', ['noreply@anthropic.com']],
+    ['z', 'cursor', ['cursoragent@cursor.com']],
+    ['w', UNKNOWN, []],
+  ]);
+});
+
+test('a signed commit is read the same when git is set to show signatures', async (t) => {
+  if (spawnSync('ssh-keygen', ['-?']).error) return t.skip('needs ssh-keygen');
+  const { work, git } = await armed(t, '');
+  const key = join(work, '..', 'key');
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', key]);
+  writeFileSync(join(work, '..', 'allowed'), `test@example.com ${readFileSync(`${key}.pub`, 'utf8')}`);
+  git('config', 'gpg.format', 'ssh');
+  git('config', 'user.signingkey', key);
+  git('config', 'gpg.ssh.allowedSignersFile', join(work, '..', 'allowed'));
+  git('config', 'log.showSignature', 'true');
+  writeFileSync(join(work, 'a.txt'), 'a');
+  git('add', '-A');
+  execFileSync('git', ['commit', '-q', '-S', '-m', 'Fix'], { cwd: work, env: cleanEnv({ GIT_AUTHOR_EMAIL: 'cursoragent@cursor.com' }) });
+  assert.match(git('log', '-1', '--format=%ae'), /Good "git" signature/);
+  assert.equal((await run('git', ['push', 'origin', 'HEAD'], work)).code, 0);
+  assert.deepEqual(agents(work), [['feature/x', 'cursor', ['cursoragent@cursor.com']]]);
 });
 
 test('agents in separate worktrees share one budget', async (t) => {
@@ -118,6 +235,9 @@ test('only-agents leaves people alone', async (t) => {
   const { commitAndPush } = await armed(t, 'only-agents: true\nlimits: { pushes-per-hour: 0 }');
   assert.equal((await commitAndPush()).code, 0);
   assert.notEqual((await commitAndPush({ CURSOR_AGENT: '1' })).code, 0);
+  assert.notEqual((await commitAndPush({ PUSHFUSE_AGENT: 'nightly' })).code, 0);
+  // A shell can say it is not an agent's.
+  assert.equal((await commitAndPush({ PUSHFUSE_AGENT: '0', CLAUDECODE: 'false' })).code, 0);
 });
 
 test('a broken config never blocks a push, and says so', async (t) => {

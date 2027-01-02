@@ -7374,6 +7374,202 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
+// packages/core/src/attribution.ts
+var EVIDENCE_KINDS = ["actor", "triggering-actor", "pull-request-author", "commit-author", "co-author", "branch", "environment"];
+var ACCOUNTS = ["actor", "triggering-actor"];
+var PUSH_EVIDENCE = ["commit-author", "co-author", "branch", "environment"];
+var KNOWN_AGENTS = [
+  // Copilot's commits and trailers carry its login in a no-reply address, whatever name they give.
+  { id: "copilot", logins: ["Copilot"], emails: [], branchPrefixes: ["copilot/"], env: [] },
+  { id: "claude", logins: ["claude[bot]"], emails: ["noreply@anthropic.com"], branchPrefixes: ["claude/"], env: ["CLAUDECODE"] },
+  { id: "codex", logins: ["chatgpt-codex-connector[bot]"], emails: ["noreply@openai.com"], branchPrefixes: ["codex/"], env: ["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"] },
+  { id: "cursor", logins: ["cursor[bot]"], emails: ["cursoragent@cursor.com"], branchPrefixes: ["cursor/"], env: ["CURSOR_AGENT"] },
+  { id: "devin", logins: ["devin-ai-integration[bot]"], emails: [], branchPrefixes: ["devin/"], env: [] },
+  { id: "jules", logins: ["google-labs-jules[bot]"], emails: [], branchPrefixes: [], env: [] },
+  { id: "opencode", logins: ["opencode-agent[bot]"], emails: ["noreply@opencode.ai", "opencode@opencode.ai"], branchPrefixes: ["opencode/"], env: ["OPENCODE"] },
+  { id: "gemini", logins: ["gemini-code-assist[bot]"], emails: ["gemini-code-assist@google.com"], branchPrefixes: [], env: ["GEMINI_CLI"] },
+  { id: "amp", logins: [], emails: ["amp@ampcode.com"], branchPrefixes: [], env: [] },
+  { id: "aider", logins: [], emails: ["aider@aider.chat"], branchPrefixes: [], env: [] }
+];
+var AGENT_VARIABLE = "PUSHFUSE_AGENT";
+var UNKNOWN = "unknown";
+var ID = /^[a-z0-9][a-z0-9._-]{0,38}(\[bot\])?$/;
+var UNNAMED = /* @__PURE__ */ new Set(["1", "true", "yes", "on"]);
+var OFF = /* @__PURE__ */ new Set(["", "0", "false", "no", "off"]);
+var MAX_VALUE = 200;
+var MAX_EVIDENCE = 20;
+var lower = (s) => s.toLowerCase();
+var BY_LOGIN = new Map(KNOWN_AGENTS.flatMap((a) => a.logins.map((l) => [lower(l), a.id])));
+var BY_EMAIL = new Map(KNOWN_AGENTS.flatMap((a) => a.emails.map((e) => [lower(e), a.id])));
+var BY_VARIABLE = new Map(KNOWN_AGENTS.flatMap((a) => a.env.map((v) => [v, a.id])));
+var KNOWN_IDS = new Set(KNOWN_AGENTS.map((a) => a.id));
+var VARIABLES = [...BY_VARIABLE.keys(), AGENT_VARIABLE];
+var ALIASES = /* @__PURE__ */ new Map([
+  ["claude-code", "claude"],
+  ["gemini-cli", "gemini"],
+  ["agent", null],
+  ["copilot-swe-agent[bot]", "copilot"]
+]);
+function agentOfLogin(login) {
+  const l = lower(login.trim());
+  return BY_LOGIN.get(l) ?? (l.endsWith("[bot]") && ID.test(l) ? agentOfId(l) : null);
+}
+var NOREPLY = /^(?:\d+\+)?([^@+]+)@users\.noreply\.github\.com$/i;
+function agentOfAddress(email) {
+  const address = email.trim();
+  const known = BY_EMAIL.get(lower(address));
+  if (known) return known;
+  const login = NOREPLY.exec(address)?.[1];
+  return login ? agentOfLogin(login) : null;
+}
+function agentOfBranch(branch) {
+  const b = lower(branch);
+  return KNOWN_AGENTS.find((a) => a.branchPrefixes.some((p) => b.startsWith(p) && b.length > p.length))?.id ?? null;
+}
+function agentOfId(id) {
+  if (id === UNKNOWN) return null;
+  const alias = ALIASES.get(id);
+  return alias !== void 0 ? alias : BY_LOGIN.get(id) ?? id;
+}
+var agentOfName = (name2) => ID.test(name2) && !UNNAMED.has(name2) && !OFF.has(name2) ? agentOfId(name2) : null;
+function agentOfVariable(value) {
+  if (value === AGENT_VARIABLE) return null;
+  const prefix = `${AGENT_VARIABLE}=`;
+  if (!value.startsWith(prefix)) return BY_VARIABLE.get(value);
+  return agentOfName(value.slice(prefix.length)) ?? void 0;
+}
+var AGENT_OF = {
+  actor: agentOfLogin,
+  "triggering-actor": agentOfLogin,
+  "pull-request-author": agentOfLogin,
+  "commit-author": agentOfAddress,
+  "co-author": agentOfAddress,
+  branch: agentOfBranch,
+  environment: agentOfVariable
+};
+var UNSAFE = /[\s\p{Cc}\p{Cf}\p{Cs}]/u;
+function clip(value) {
+  if (value.length <= MAX_VALUE) return value;
+  const end = /[\uD800-\uDBFF]/.test(value[MAX_VALUE - 2]) ? MAX_VALUE - 2 : MAX_VALUE - 1;
+  return `${value.slice(0, end)}\u2026`;
+}
+function evidenceFor(kind, raw) {
+  const trimmed = kind === "commit-author" || kind === "co-author" ? lower(raw.trim()) : raw.trim();
+  if (trimmed === "" || UNSAFE.test(trimmed)) return void 0;
+  const value = clip(trimmed);
+  const agent = AGENT_OF[kind](value);
+  if (agent === void 0 || agent === null && kind !== "environment") return void 0;
+  return { kind, value, agent, strength: ACCOUNTS.includes(kind) ? "confirmed" : "likely" };
+}
+var CO_AUTHOR = /^co-authored-by:[^<>\r\n]*<([^<>\s]+)>[ \t]*\r?$/gim;
+function variableEvidence(name2, value) {
+  const given = lower(value.trim());
+  if (OFF.has(given)) return void 0;
+  if (name2 !== AGENT_VARIABLE) return evidenceFor("environment", name2);
+  return evidenceFor("environment", agentOfName(given) === null ? name2 : `${name2}=${given}`);
+}
+var startedTheRun = (e) => e.kind === "actor";
+var isLikely = (e) => e.strength === "likely";
+var startedThisAttempt = (e) => e.kind === "triggering-actor";
+function firstForEach(list2) {
+  const first = /* @__PURE__ */ new Map();
+  for (const e of list2) if (e.agent !== null && !first.has(e.agent)) first.set(e.agent, e);
+  return first;
+}
+function settle(found) {
+  const seen = /* @__PURE__ */ new Set();
+  const all = [];
+  for (const e of found) {
+    if (!e) continue;
+    const key = `${e.kind}\0${e.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    all.push(e);
+  }
+  if (all.length <= MAX_EVIDENCE) return all;
+  const kept = /* @__PURE__ */ new Set();
+  const keep = (list2) => {
+    for (const e of list2) if (kept.size < MAX_EVIDENCE) kept.add(e);
+  };
+  for (const group of [startedTheRun, isLikely, startedThisAttempt]) keep([...firstForEach(all.filter(group)).values()].slice(0, 2));
+  const first = firstForEach(all);
+  keep([...first].filter(([agent]) => KNOWN_IDS.has(agent)).map(([, e]) => e));
+  keep(first.values());
+  keep(all);
+  return all.filter((e) => kept.has(e));
+}
+function gather(facts) {
+  const found = [];
+  if (facts.actor) found.push(evidenceFor("actor", facts.actor));
+  if (facts.triggeringActor) found.push(evidenceFor("triggering-actor", facts.triggeringActor));
+  if (facts.pullRequestAuthor) found.push(evidenceFor("pull-request-author", facts.pullRequestAuthor));
+  if (facts.branch) found.push(evidenceFor("branch", facts.branch.replace(/^refs\/heads\//, "")));
+  for (const name2 of VARIABLES) {
+    const value = facts.env?.[name2];
+    if (value !== void 0) found.push(variableEvidence(name2, value));
+  }
+  for (const commit of facts.commits ?? []) {
+    if (commit.authorEmail) found.push(evidenceFor("commit-author", commit.authorEmail));
+    const message = commit.message ?? "";
+    const body = message.includes("\n") ? message.slice(message.indexOf("\n") + 1) : "";
+    for (const [, email] of body.matchAll(CO_AUTHOR)) found.push(evidenceFor("co-author", email));
+  }
+  return settle(found);
+}
+var agentsIn = (list2) => new Set(list2.flatMap((e) => e.agent === null ? [] : [e.agent]));
+function attribute(evidence) {
+  const list2 = [...evidence];
+  const answer = (agent, confidence) => ({ agent, confidence, evidence: list2 });
+  const unknown = answer(null, "unknown");
+  const named = (group) => [...agentsIn(list2.filter(group))];
+  const actor = named(startedTheRun);
+  if (actor.length > 0) return actor.length === 1 ? answer(actor[0], "confirmed") : unknown;
+  const likely = named(isLikely);
+  const attempt = named(startedThisAttempt);
+  if (likely.length > 1) return unknown;
+  if (likely.length === 1) return answer(likely[0], attempt.length === 1 && attempt[0] === likely[0] ? "confirmed" : "likely");
+  return attempt.length === 1 ? answer(attempt[0], "confirmed") : unknown;
+}
+var attributeFacts = (facts) => attribute(gather(facts));
+var PHRASE = {
+  actor: (v) => `the run was started by ${v}`,
+  "triggering-actor": (v) => `this attempt was started by ${v}`,
+  "pull-request-author": (v) => `the pull request was opened by ${v}`,
+  "commit-author": (v) => `a commit is authored by ${v}`,
+  "co-author": (v) => `a commit is co-authored by ${v}`,
+  branch: (v) => `the branch is ${v}`,
+  environment: (v) => `the shell has ${v.includes("=") ? v : `${v} set`}`
+};
+var phrase = (e) => PHRASE[e.kind](e.value);
+function phrases(list2) {
+  const all = list2.map(phrase);
+  return all.length < 3 ? all.join(" and ") : `${all.slice(0, -1).join(", ")}, and ${all.at(-1)}`;
+}
+var label = (a) => a.agent === null ? UNKNOWN : `${a.agent}, ${a.confidence}`;
+function describe(a) {
+  if (a.evidence.length === 0) return `${UNKNOWN}: nothing points to an agent.`;
+  if (a.agent === null) {
+    const why = agentsIn(a.evidence).size > 1 ? "the evidence points to more than one agent" : "an agent is at work, but nothing says which";
+    return `${UNKNOWN}: ${why}: ${phrases(a.evidence)}.`;
+  }
+  const decided = (e) => e.agent === a.agent && e.strength === a.confidence;
+  const rest = a.evidence.filter((e) => !decided(e));
+  const also = rest.length ? ` Also seen: ${phrases(rest)}.` : "";
+  return `${label(a)}: ${phrases(a.evidence.filter(decided))}.${also}`;
+}
+function parseAttribution(v, kinds = EVIDENCE_KINDS) {
+  if (typeof v !== "object" || v === null) return void 0;
+  const { evidence } = v;
+  if (!Array.isArray(evidence)) return void 0;
+  return attribute(settle(evidence.map((item) => parseEvidence(item, kinds))));
+}
+function parseEvidence(v, kinds = EVIDENCE_KINDS) {
+  if (typeof v !== "object" || v === null) return void 0;
+  const { kind, value } = v;
+  if (!kinds.includes(kind) || typeof value !== "string") return void 0;
+  return evidenceFor(kind, value);
+}
+
 // packages/core/src/money.ts
 var usd = (n) => n > 0 && n < 0.01 ? "<$0.01" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -7387,9 +7583,9 @@ var GPU_4_CORE = { linux: 0.052, windows: 0.102 };
 var HOSTED_DEFAULT_TIMEOUT = 360;
 var SLIM_TIMEOUT = 15;
 function priceRunner(labels) {
-  const label = labels.join(", ") || "unknown";
+  const label2 = labels.join(", ") || "unknown";
   const all = labels.map((l2) => l2.toLowerCase());
-  const base = { label, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
+  const base = { label: label2, macos: false, defaultTimeout: HOSTED_DEFAULT_TIMEOUT, standard: true, selfHosted: false, guessed: false };
   const otherHost = all.some((x) => /^(depot|namespace|nscloud|blacksmith|buildjet|warp)-/.test(x));
   if (all.includes("self-hosted") || otherHost) return { ...base, usdPerMinute: 0, standard: false, selfHosted: true };
   if (all.some((x) => x.includes("gpu"))) {
@@ -7533,7 +7729,7 @@ var import_yaml3 = __toESM(require_dist(), 1);
 var import_yaml2 = __toESM(require_dist(), 1);
 
 // src/expr.ts
-var UNKNOWN = /* @__PURE__ */ Symbol("unknown");
+var UNKNOWN2 = /* @__PURE__ */ Symbol("unknown");
 var YOU = "(you)";
 var Json = class {
   value;
@@ -7555,13 +7751,13 @@ function tokenize(src) {
   if (src.slice(end).trim()) throw new SyntaxError(`cannot read expression: ${src}`);
   return out;
 }
-var truthy = (v) => v === UNKNOWN ? UNKNOWN : !(v === null || v === false || v === "" || v === 0);
+var truthy = (v) => v === UNKNOWN2 ? UNKNOWN2 : !(v === null || v === false || v === "" || v === 0);
 var toNumber = (v) => v === null || v === "" ? 0 : typeof v === "number" ? v : v instanceof Json ? NaN : Number(v);
 function looseEqual(a, b) {
-  if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
+  if (a === UNKNOWN2 || b === UNKNOWN2) return UNKNOWN2;
   if (typeof a === "string" && typeof b === "string") {
     const other = a === YOU ? b : b === YOU ? a : void 0;
-    if (other && other !== YOU && !/bot\]?$/i.test(other)) return UNKNOWN;
+    if (other && other !== YOU && !/bot\]?$/i.test(other)) return UNKNOWN2;
     return a.toLowerCase() === b.toLowerCase();
   }
   if (a === null && b === null) return true;
@@ -7596,7 +7792,7 @@ var Parser = class {
     while (this.take("||")) {
       const b = this.and();
       const t = truthy(a);
-      a = t === true ? a : t === false ? b : this.guess && truthy(b) === true ? b : UNKNOWN;
+      a = t === true ? a : t === false ? b : this.guess && truthy(b) === true ? b : UNKNOWN2;
     }
     return a;
   }
@@ -7605,7 +7801,7 @@ var Parser = class {
     while (this.take("&&")) {
       const b = this.compare();
       const t = truthy(a);
-      a = t === false ? a : t === true ? b : truthy(b) === false ? b : UNKNOWN;
+      a = t === false ? a : t === true ? b : truthy(b) === false ? b : UNKNOWN2;
     }
     return a;
   }
@@ -7617,9 +7813,9 @@ var Parser = class {
       if (op === "==") return looseEqual(a, b);
       if (op === "!=") {
         const eq = looseEqual(a, b);
-        return eq === UNKNOWN ? UNKNOWN : !eq;
+        return eq === UNKNOWN2 ? UNKNOWN2 : !eq;
       }
-      if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
+      if (a === UNKNOWN2 || b === UNKNOWN2) return UNKNOWN2;
       const [x, y] = [toNumber(a), toNumber(b)];
       return op === "<" ? x < y : op === ">" ? x > y : op === "<=" ? x <= y : x >= y;
     }
@@ -7628,7 +7824,7 @@ var Parser = class {
   unary() {
     if (this.take("!")) {
       const t = truthy(this.unary());
-      return t === UNKNOWN ? UNKNOWN : !t;
+      return t === UNKNOWN2 ? UNKNOWN2 : !t;
     }
     if (this.take("(")) {
       const v = this.or();
@@ -7653,31 +7849,31 @@ var Parser = class {
     if (name2 === "true") return true;
     if (name2 === "false") return false;
     if (name2 === "null") return null;
-    return name2 in this.ctx ? this.ctx[name2] : UNKNOWN;
+    return name2 in this.ctx ? this.ctx[name2] : UNKNOWN2;
   }
   call(name2, args) {
     if (name2 === "always" || name2 === "success") return true;
     if (name2 === "failure" || name2 === "cancelled") return false;
-    if (args.includes(UNKNOWN)) return UNKNOWN;
+    if (args.includes(UNKNOWN2)) return UNKNOWN2;
     const [list2] = args;
     if (name2 === "fromjson") return parseJson(list2);
     if (list2 instanceof Json) {
       const items = Object.values(list2.value).map((v) => v !== null && typeof v === "object" ? new Json(v) : v);
       if (name2 === "contains") {
         const hits = items.map((v) => looseEqual(v, args[1] ?? null));
-        return hits.includes(true) || (hits.includes(UNKNOWN) ? UNKNOWN : false);
+        return hits.includes(true) || (hits.includes(UNKNOWN2) ? UNKNOWN2 : false);
       }
       if (name2 === "join") return items.map((v) => String(v ?? "")).join(args[1] === void 0 ? "," : String(args[1]));
-      return UNKNOWN;
+      return UNKNOWN2;
     }
-    if (args.some((a) => a instanceof Json)) return UNKNOWN;
+    if (args.some((a) => a instanceof Json)) return UNKNOWN2;
     if (name2 === "join") return String(list2 ?? "");
     const s = args.map((a) => String(a ?? "").toLowerCase());
-    if (name2 === "contains") return args[1] === YOU ? UNKNOWN : s[0].includes(s[1]);
+    if (name2 === "contains") return args[1] === YOU ? UNKNOWN2 : s[0].includes(s[1]);
     if (name2 === "startswith") return s[0].startsWith(s[1]);
     if (name2 === "endswith") return s[0].endsWith(s[1]);
     if (name2 === "format") return String(args[0]).replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n) + 1] ?? ""));
-    return UNKNOWN;
+    return UNKNOWN2;
   }
 };
 function parseJson(text2) {
@@ -7689,21 +7885,21 @@ function evaluate(src, ctx, guess = true) {
   try {
     return new Parser(tokenize(src), ctx, guess).parse();
   } catch {
-    return UNKNOWN;
+    return UNKNOWN2;
   }
 }
 function resolve(raw, ctx, guess = true) {
   if (raw === void 0 || raw === null) return null;
-  if (typeof raw !== "string") return typeof raw === "number" || typeof raw === "boolean" ? raw : UNKNOWN;
+  if (typeof raw !== "string") return typeof raw === "number" || typeof raw === "boolean" ? raw : UNKNOWN2;
   const whole = /^\s*\$\{\{((?:(?!\}\}).)*)\}\}\s*$/s.exec(raw);
   if (whole) return evaluate(whole[1], ctx, guess);
   let unknown = false;
   const text2 = raw.replace(/\$\{\{(.*?)\}\}/gs, (_, inner) => {
     const v = evaluate(inner, ctx, guess);
-    if (v === UNKNOWN) unknown = true;
-    return String(v === UNKNOWN ? "" : v ?? "");
+    if (v === UNKNOWN2) unknown = true;
+    return String(v === UNKNOWN2 ? "" : v ?? "");
   });
-  return unknown ? UNKNOWN : text2;
+  return unknown ? UNKNOWN2 : text2;
 }
 function condition(raw, ctx) {
   if (raw === void 0 || raw === null) return true;
@@ -7848,14 +8044,14 @@ function matrixList(raw, ctx) {
   const value = resolve(raw, ctx);
   return {
     list: value instanceof Json && Array.isArray(value.value) ? value.value : void 0,
-    known: resolve(raw, ctx, false) !== UNKNOWN
+    known: resolve(raw, ctx, false) !== UNKNOWN2
   };
 }
 var nameIn = (o, name2) => name2 in o ? name2 : Object.keys(o).find((k) => k.toLowerCase() === name2.toLowerCase());
 function readMatrix(raw, ctx) {
   if (typeof raw === "string") {
     const value = resolve(raw, ctx);
-    const known2 = resolve(raw, ctx, false) !== UNKNOWN;
+    const known2 = resolve(raw, ctx, false) !== UNKNOWN2;
     return value instanceof Json && isDict(value.value) ? { ...readMatrix(value.value, ctx), known: known2 } : { combos: [{}], known: known2 };
   }
   if (!isDict(raw)) return { combos: [{}], known: true };
@@ -7901,7 +8097,7 @@ function cancelsOldRuns(concurrency, ctx) {
   if (!isDict(concurrency) || resolve(concurrency["cancel-in-progress"], ctx) !== true) return false;
   const nameFor = (push) => resolve(concurrency.group, { ...ctx, ...Object.fromEntries(PER_PUSH.map((k) => [k, push])) });
   const [first, second] = [nameFor("1"), nameFor("2")];
-  if (first === UNKNOWN) return !PER_PUSH.some((k) => String(concurrency.group).includes(k));
+  if (first === UNKNOWN2) return !PER_PUSH.some((k) => String(concurrency.group).includes(k));
   return first === second;
 }
 function contextFor(event, s, o) {
@@ -7967,14 +8163,14 @@ function matrixRunner(raw, combo) {
     value = value[key];
   }
   const labels = isDict(value) ? value.labels ?? value.group : value;
-  if (Array.isArray(labels) && labels.length && labels.every((label) => typeof label === "string")) return value;
+  if (Array.isArray(labels) && labels.length && labels.every((label2) => typeof label2 === "string")) return value;
   return isDict(value) && typeof labels === "string" ? value : raw;
 }
 function runnerLabels(raw, ctx) {
   const labels = isDict(raw) ? raw.labels ?? raw.group : raw;
   return (Array.isArray(labels) ? labels : [labels]).map((l) => {
     const v = resolve(l, ctx);
-    return v === UNKNOWN || v === null ? String(l) : String(v);
+    return v === UNKNOWN2 || v === null ? String(l) : String(v);
   });
 }
 function calledPath(from, uses) {
@@ -8003,7 +8199,7 @@ function jobStates(wf, ctx) {
     }
     const waits = !runsAfterFailure(job);
     const met = condition(job.if, own);
-    const state = met === false || waits && above === "skipped" ? "skipped" : met === UNKNOWN || waits && above === "maybe" ? "maybe" : "runs";
+    const state = met === false || waits && above === "skipped" ? "skipped" : met === UNKNOWN2 || waits && above === "maybe" ? "maybe" : "runs";
     const result = { state, above, ctx: own };
     out.set(id, result);
     return result;
@@ -8216,8 +8412,8 @@ var fixRepo = (repo, durations, timeout) => repo.workflows.map((wf) => editSafel
 // src/git.ts
 import { execFileSync } from "node:child_process";
 import { resolve as resolve2 } from "node:path";
-function gitOutput(cwd2, args, env = process.env) {
-  return execFileSync("git", args, { cwd: cwd2, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 });
+function gitOutput(cwd2, args, env = process.env, input) {
+  return execFileSync("git", args, { cwd: cwd2, env, encoding: "utf8", input, stdio: [input === void 0 ? "ignore" : "pipe", "pipe", "pipe"], maxBuffer: 64 << 20 });
 }
 function git(cwd2, ...args) {
   return gitOutput(cwd2, args).trim();
@@ -8257,6 +8453,25 @@ function pushScenario(cwd2, remote, base, { branch, tag, from, to }) {
     files: from ? changedFiles(cwd2, `${from}..${to}`) : void 0,
     prFiles: pullRequest ? changedFiles(cwd2, `refs/remotes/${remote}/${base}...${to}`) : void 0
   };
+}
+var MAX_COMMITS = 50;
+function pushedCommits(cwd2, to, from) {
+  const remoteTips = [...new Set((tryGit(cwd2, "for-each-ref", "--format=%(objectname)", "refs/remotes/") ?? "").split("\n").filter(Boolean))];
+  const log = (known) => {
+    let out;
+    try {
+      const args = ["log", "-z", "--no-show-signature", `--max-count=${MAX_COMMITS}`, "--format=%ae%n%B", "--stdin", to, "--"];
+      out = gitOutput(cwd2, args, { ...process.env, GIT_NO_LAZY_FETCH: "1" }, known.map((ref) => `^${ref}
+`).join(""));
+    } catch {
+      return void 0;
+    }
+    return out.split("\0").filter(Boolean).map((record) => {
+      const newline = record.indexOf("\n");
+      return newline < 0 ? { authorEmail: record } : { authorEmail: record.slice(0, newline), message: record.slice(newline + 1) };
+    });
+  };
+  return (from ? log([from, ...remoteTips]) : void 0) ?? (remoteTips.length > 0 ? log(remoteTips) : void 0) ?? [];
 }
 function parseSlug(url) {
   return /[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(url.trim())?.[1];
@@ -8725,6 +8940,16 @@ var Ledger = class {
   }
 };
 var withinHour = (e, now) => e.at > now - HOUR;
+var attributionOf = (e) => parseAttribution(e.agent, PUSH_EVIDENCE);
+var OLDER_NAMES = /* @__PURE__ */ new Map([
+  ["claude-code", "claude"],
+  ["cursor", "cursor"],
+  ["codex", "codex"],
+  ["gemini-cli", "gemini"],
+  ["opencode", "opencode"],
+  ["agent", UNKNOWN]
+]);
+var olderAgent = (e) => OLDER_NAMES.get(e.by);
 function create(path, content) {
   let fd;
   try {
@@ -8787,17 +9012,10 @@ function loadRepo(root) {
 var MARK = "# installed by pushfuse";
 var ZERO = /^0+$/;
 var SKIP_CI = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:\s*true$/im;
-var AGENTS = [
-  ["CLAUDECODE", "claude-code"],
-  ["CURSOR_AGENT", "cursor"],
-  ["CODEX_THREAD_ID", "codex"],
-  ["CODEX_SANDBOX", "codex"],
-  ["CODEX_CI", "codex"],
-  ["GEMINI_CLI", "gemini-cli"],
-  ["OPENCODE", "opencode"],
-  ["PUSHFUSE_AGENT", "agent"]
-];
-var detectAgent = (env) => AGENTS.find(([v]) => env[v])?.[1];
+function shellAgent(env) {
+  const shell = attributeFacts({ env });
+  return shell.evidence.length > 0 ? shell : void 0;
+}
 function hookPath(cwd2) {
   return resolve3(cwd2, git(cwd2, "rev-parse", "--git-path", "hooks"), "pre-push");
 }
@@ -8853,25 +9071,22 @@ function parseRefs(stdin) {
 async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
   const root = repoRoot(cwd2);
   const config = loadConfig(root);
-  const agent = detectAgent(env);
+  const shell = shellAgent(env);
   const refs = parseRefs(stdin);
-  if (refs.length === 0 || config.onlyAgents && !agent) return { allowed: true, message: "" };
+  if (refs.length === 0 || config.onlyAgents && !shell) return { allowed: true, message: "" };
   const repo = loadRepo(root);
   const base = defaultBranch(cwd2, remote);
   const ledger2 = new Ledger(stateDir(cwd2));
   const durations = ledger2.durations();
   const cost = { publicRepo: config.publicRepo, assumeMinutes: config.assumeMinutes, durations };
   const planned = refs.map((ref) => {
-    const entry = { type: "push", at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, by: agent ?? "person", prices: PRICE_LIST.version };
-    if (SKIP_CI.test(tryGit(cwd2, "log", "-1", "--format=%B", ref.localSha) ?? "")) return { ...entry, usd: 0, jobs: 0 };
-    const scenario = pushScenario(cwd2, remote, base, {
-      branch: ref.branch,
-      tag: ref.tag,
-      from: ZERO.test(ref.remoteSha) ? void 0 : ref.remoteSha,
-      to: ref.localSha
-    });
+    const from = ZERO.test(ref.remoteSha) ? void 0 : ref.remoteSha;
+    const entry = { type: "push", at: now, branch: ref.branch ?? TAGS, ref: ref.ref, sha: ref.localSha, prices: PRICE_LIST.version };
+    const agent = () => attributeFacts({ env, branch: ref.branch, commits: pushedCommits(cwd2, ref.localSha, from) });
+    if (SKIP_CI.test(tryGit(cwd2, "log", "-1", "--format=%B", ref.localSha) ?? "")) return { ...entry, usd: 0, jobs: 0, agent };
+    const scenario = pushScenario(cwd2, remote, base, { branch: ref.branch, tag: ref.tag, from, to: ref.localSha });
     const jobs = jobsForPush(repo, scenario, { repository: originSlug(cwd2), publicRepo: config.publicRepo });
-    return { ...entry, usd: expectedCost(jobs, cost), jobs: jobs.length };
+    return { ...entry, usd: expectedCost(jobs, cost), jobs: jobs.length, agent };
   });
   return ledger2.locked(() => {
     const past = ledger2.recent(now);
@@ -8889,16 +9104,19 @@ async function checkPush({ cwd: cwd2, remote, stdin, env, now = Date.now() }) {
         },
         config.limits
       );
-      if (reason) return { allowed: false, message: blownMessage(p, reason, agent) };
+      if (reason) return { allowed: false, message: blownMessage(p, reason, shell !== void 0) };
     }
-    for (const p of counted) ledger2.append(p);
+    for (const { agent, ...p } of counted) {
+      const a = agent();
+      ledger2.append({ ...p, agent: a, by: a.agent ?? UNKNOWN });
+    }
     const jobs = planned.reduce((s, p) => s + p.jobs, 0);
     const price = planned.reduce((s, p) => s + p.usd, 0);
     const message = jobs === 0 ? "pushfuse: this push starts no CI jobs." : `pushfuse: this push starts ${jobs} CI job${jobs === 1 ? "" : "s"}, about ${usd(price)}. Last 24 hours: ${usd(repoUsd)} of ${usd(config.limits.usdPerDay)}, estimated.`;
     return { allowed: true, message };
   });
 }
-function blownMessage(p, reason, agent) {
+function blownMessage(p, reason, toAgent) {
   return [
     `pushfuse: push to "${p.ref.replace(/^refs\/(heads|tags)\//, "")}" stopped, because ${reason}.`,
     `This push would start ${p.jobs} CI job${p.jobs === 1 ? "" : "s"}, about ${usd(p.usd)}.`,
@@ -8907,7 +9125,7 @@ function blownMessage(p, reason, agent) {
     "What to do instead:",
     "  1. Keep committing locally. Nothing is lost.",
     "  2. Run the tests on this machine, and push once when they pass.",
-    agent ? '  3. If the push is needed now, stop and ask the person you work for. Only they should run "pushfuse reset".' : '  3. If the push is needed now, run "npx github:rajak73/pushfuse reset" and push again.'
+    toAgent ? '  3. If the push is needed now, stop and ask the person you work for. Only they should run "pushfuse reset".' : '  3. If the push is needed now, run "npx github:rajak73/pushfuse reset" and push again.'
   ].join("\n");
 }
 
@@ -9295,7 +9513,7 @@ function table(rows) {
   const widths = (rows[0] ?? []).map((_, c) => Math.max(...rows.map((r) => (r[c] ?? "").length)));
   return rows.map((r) => `  ${r.map((cell, c) => c ? cell.padStart(widths[c]) : cell.padEnd(widths[c])).join("   ")}`).join("\n");
 }
-var clip = (s, max) => s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
+var clip2 = (s, max) => s.length > max ? `${s.slice(0, max - 1)}\u2026` : s;
 
 // src/cli.ts
 var HELP = `${bold("pushfuse")}: a fuse for your CI bill
@@ -9617,23 +9835,38 @@ function runStatus() {
     print("No pushes counted in the last 24 hours.");
     return;
   }
+  const who = new Map(recent.map((e) => [e, whoPushed(e)]));
   const rows = [...Map.groupBy(recent, (e) => e.branch)].map(([branch, list2]) => [
-    clip(branch, 40),
+    clip2(branch, 40),
     `${list2.filter((e) => withinHour(e, now)).length} in the last hour`,
     `${list2.length} in 24 hours`,
     usd(list2.reduce((s, e) => s + e.usd, 0)),
-    [...new Set(list2.map((e) => e.by))].join(", ")
+    [...new Set(list2.map((e) => who.get(e).label))].join("; ")
   ]);
   print(table(rows));
+  print("\nWho pushed, and what shows it:");
+  const groups = [...Map.groupBy(recent, (e) => who.get(e).text)];
+  const width = Math.max(...groups.map(([, list2]) => String(list2.length).length));
+  for (const [text2, list2] of groups) print(`  ${String(list2.length).padStart(width)} ${list2.length === 1 ? "push  " : "pushes"}  ${text2}`);
   print(`
 Total: ${bold(usd(recent.reduce((s, e) => s + e.usd, 0)))} of ${usd(limits.usdPerDay)}, estimated.`);
   const older = recent.filter((e) => e.prices !== PRICE_LIST.version).length;
   if (older) print(dim(`${older} of these pushes ${older === 1 ? "was" : "were"} estimated with an earlier price list.`));
 }
+function whoPushed(e) {
+  const a = attributionOf(e);
+  if (a) return { label: label(a), text: describe(a) };
+  const older = olderAgent(e);
+  const name2 = older ?? "no agent";
+  const found = older === void 0 ? "none" : older === UNKNOWN ? "an agent with no name" : "it";
+  return { label: `${name2}, no evidence`, text: `${name2}, no evidence: counted by pushfuse 1.3 or earlier, which found ${found} in the shell's variables and kept no evidence.` };
+}
 async function runReset() {
   needGit();
-  const agent = detectAgent(process.env);
-  if (agent) throw new UserError(`"reset" is for the person in charge, and this shell belongs to an agent (${agent}). Ask them to run it.`);
+  const shell = shellAgent(process.env);
+  if (shell) {
+    throw new UserError(`"reset" is for the person in charge, and this shell belongs to an agent (${label(shell)}: ${phrases(shell.evidence)}). Ask them to run it.`);
+  }
   const l = ledger();
   await l.locked(() => l.append({ type: "reset", at: Date.now() }));
   print(green("Fuse reset.") + " The count starts again from zero.");
@@ -9671,7 +9904,7 @@ ${bold(slug)}, last ${count(days, "day")}: ${count(r.runs, "run")}, ${count(r.to
   const section = (title, lines) => {
     print(`
 ${bold(title)}`);
-    print(table(lines.slice(0, 5).map((l) => [clip(l.name, 44), count(l.runs, "run"), `${l.minutes} min`, usd(l.usd)])));
+    print(table(lines.slice(0, 5).map((l) => [clip2(l.name, 44), count(l.runs, "run"), `${l.minutes} min`, usd(l.usd)])));
   };
   section("By branch", r.branches);
   section("By workflow", r.workflows);
@@ -9767,7 +10000,7 @@ async function runStop() {
     print(`Nothing is running in ${slug}.`);
     return;
   }
-  for (const r of runs) print(`  ${clip(r.name, 30)}  ${dim(clip(r.head_branch ?? "", 40))}  ${r.status}`);
+  for (const r of runs) print(`  ${clip2(r.name, 30)}  ${dim(clip2(r.head_branch ?? "", 40))}  ${r.status}`);
   if (!opt.yes) {
     print(`
 Run ${bold(`${SELF} stop --yes`)} to cancel ${runs.length === 1 ? "this run" : `these ${runs.length} runs`}.`);

@@ -295,7 +295,7 @@ Invoiced dollars come from GitHub's billing usage report. "Invoiced" is at list 
 - **Runner labels that GitHub's price list doesn't have** are priced as the smallest paid runner, also in public repositories, and the summary says which ones were guessed. Put `self-hosted` in `runs-on` for your own machines, and they cost nothing.
 - **The override label trusts write access.** A tool that acts with a person's own token counts as that person. Give agents a token without write access, or a GitHub App, whose labels never count.
 - **A branch that changes its workflow can still remove the fuse.** Inputs can't raise the limits, but the jobs run from the branch's workflow. A required `fuse` check stops the merge, and a [GitHub budget](https://docs.github.com/en/billing/concepts/budgets-and-alerts) stops the spending.
-- **The PushFuse server is yours to run.** Nobody hosts one yet, it trusts OIDC tokens from github.com only, and budgets are set from the command line until there is a dashboard. [What it does and doesn't do](apps/api/README.md#limits-of-this-version).
+- **There is no PushFuse server to set `server-url` to yet.** Nobody hosts one, and the code in `apps/` is proprietary: it may be run only under an agreement with its owner, as [its licence](apps/api/LICENSE) says. The server trusts OIDC tokens from github.com only, and budgets are set from the command line until there is a dashboard. [What it does and doesn't do](apps/api/README.md#limits-of-this-version).
 - **The hook lets a push through when it can't decide,** and says why. A bug there should never keep you from your work. The action follows `failure-policy`, above.
 
 ## Can you trust the job count?

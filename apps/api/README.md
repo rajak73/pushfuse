@@ -92,14 +92,14 @@ Authorization: Bearer <the job's GitHub Actions OIDC token>
 Idempotency-Key: gha-<run id>-<run attempt>
 Content-Type: application/json
 
-{"estimateUsdMicros": 240000}
+{}
 ```
 
-The token says which repository, branch, commit, event, actor and workflow the run is; the body can only add an estimate. The server checks the token's signature against GitHub's published keys, its issuer, its expiry and its audience, and takes the account from `repository_owner_id`. The App has to be installed on the repository and not suspended.
+The token says which repository, branch, commit, event, actor and workflow the run is; the body can only add an estimate, as `{"estimateUsdMicros": 240000}`. The action sends none yet. The server checks the token's signature against GitHub's published keys, its issuer, its expiry and its audience, and takes the account from `repository_owner_id`. The App has to be installed on the repository and not suspended.
 
 In one transaction the server then:
 
-1. Holds the larger of the caller's estimate and the average measured cost of the last 20 finished runs of the same workflow, so a low estimate cannot get a run past a budget.
+1. Holds the larger of the caller's estimate and the average measured cost of the last 20 runs of the same workflow that ran to the end, so a low estimate cannot get a run past a budget. Runs that were cancelled or skipped, or that a budget stopped, are left out; when the workflow has no such run yet, the repository's other workflows stand in for it.
 2. Counts the run's push, `<repository>:<branch>:<commit>`, once in each window, so the workflows one push starts, and their re-runs, are one push. For a pull request the branch and commit are its head's, from the run's `workflow_run` webhook, because its token names another commit: the merge commit GitHub makes for a `pull_request` run, and the default branch's latest commit for a `pull_request_target` run. Until that webhook is in, such a run counts as a push of its own. A pull request from a fork counts on `<fork>:<branch>`, and no pull request counts as the default branch, whatever its head branch is called.
 3. Adds both to every budget that applies, in a fixed order. A blocking budget is changed only by a conditional `UPDATE` that fails when the run would pass it; then nothing of the run is kept and the answer is `block`. A warning budget takes the run and the answer says so.
 
@@ -143,6 +143,7 @@ A decision counts only in the budgets of the account and repository the token na
 
 - Only tokens from github.com are taken. GitHub Enterprise Server and GitHub Enterprise Cloud with data residency sign with other issuers, which the server does not trust yet.
 - The server decides only for runs that ask it. A workflow that leaves the action out, or a branch that changes the workflow, is not stopped by a budget, though what it costs counts in the budgets.
+- The hold is only as good as the history. A workflow with no finished run yet holds what the repository's other workflows cost, and a repository with no finished run holds nothing, so the first runs of a new repository can pass a dollar budget together.
 - An answer shows each budget that applied, with its usage, to the run that asked. An org budget's usage is therefore visible to the workflows of every repository the App is installed on.
 - The server has no rate limit of its own. Put it behind a proxy that has one.
 

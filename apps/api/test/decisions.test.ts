@@ -258,6 +258,32 @@ test('the server holds what recent runs of the workflow cost when the estimate i
   assert.equal((await decision(app, { runId: 23, workflow: 'release.yml' })).reservation?.usdMicros, 408_000);
 });
 
+test('the hold leaves out runs that did not run to the end, and a new workflow holds what the others cost', async (t) => {
+  const { app, db } = await setup(t);
+  await budget(db, { limitUsd: 10 });
+  await budget(db, { scope: 'branch', limitPushes: 1 });
+  const finished = async (id: number, conclusion: string, jobs: { labels: string[] }[], branch = 'main') => {
+    for (const [i, { labels }] of jobs.entries()) {
+      assert.equal((await deliver(app, 'workflow_job', workflowJobEvent({ id: id * 10 + i, runId: id, labels, conclusion, branch }))).statusCode, 202);
+    }
+    assert.equal((await deliver(app, 'workflow_run', workflowRunEvent({ id, conclusion, branch }))).statusCode, 202);
+  };
+  // Two runs of ci.yml that ran to the end, one of them failing, each with one 4-minute Linux job: $0.024 apiece.
+  await finished(11, 'success', [{ labels: ['ubuntu-latest'] }]);
+  await finished(12, 'failure', [{ labels: ['ubuntu-latest'] }]);
+  // Runs that stopped early: one cancelled after a macOS job, one skipped before any job ran, and one a budget
+  // stopped, whose second push of feature the branch budget refused.
+  await finished(13, 'cancelled', [{ labels: ['macos-latest-xlarge'] }]);
+  await finished(14, 'skipped', []);
+  assert.equal((await decision(app, { runId: 30, branch: 'feature', sha: 'a'.repeat(40) })).verdict, 'allow');
+  assert.equal((await decision(app, { runId: 15, branch: 'feature', sha: 'b'.repeat(40) })).verdict, 'block');
+  await finished(15, 'failure', [{ labels: ['macos-latest-xlarge'] }], 'feature');
+  await drain(db);
+
+  assert.equal((await decision(app, { runId: 40 })).reservation?.usdMicros, 24_000);
+  assert.equal((await decision(app, { runId: 41, workflow: 'lint.yml' })).reservation?.usdMicros, 24_000, 'a workflow with no run yet');
+});
+
 test('a branch budget counts each branch on its own, and not the default branch', async (t) => {
   const { app, db } = await setup(t);
   const perBranch = await budget(db, { scope: 'branch', limitPushes: 1 });

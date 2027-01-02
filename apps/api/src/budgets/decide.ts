@@ -295,22 +295,31 @@ async function currentCounters(tx: Tx, budgets: Budget[], branch: string | null,
 }
 
 /**
- * The average measured cost of the last finished runs of the same workflow in the same repository. A run whose
- * jobs all ran free counts as $0.
+ * The average measured cost of the last runs of the same workflow in the same repository that ran to the end, or
+ * of any of its workflows when this one has none yet. Runs that were cancelled or skipped, or that a budget
+ * stopped, cost only part of a run, so they are left out. A run whose jobs all ran free counts as $0.
  */
 async function historyEstimate(tx: Tx, repositoryId: string, workflowPath: string): Promise<bigint> {
-  const [row] = await tx.$queryRaw<{ estimate: bigint | null }[]>`
-    SELECT ceil(avg(total))::bigint AS estimate FROM (
-      SELECT coalesce(sum(c.usd_micros), 0) AS total
-      FROM workflow_run r
-      LEFT JOIN cost_entry c
-        ON c.repository_id = r.repository_id AND c.github_run_id = r.github_run_id AND c.run_attempt = r.run_attempt AND c.source = 'measured'
-      WHERE r.repository_id = ${repositoryId}::uuid AND r.workflow_path = ${workflowPath} AND r.status = 'completed'
-      GROUP BY r.id
-      ORDER BY r.github_updated_at DESC
-      LIMIT ${HISTORY_RUNS}
-    ) recent`;
-  return row?.estimate ?? 0n;
+  const average = async (workflow: string | null) => {
+    const [row] = await tx.$queryRaw<{ estimate: bigint | null }[]>`
+      SELECT ceil(avg(total))::bigint AS estimate FROM (
+        SELECT (
+          SELECT coalesce(sum(c.usd_micros), 0) FROM cost_entry c
+          WHERE c.repository_id = r.repository_id AND c.github_run_id = r.github_run_id AND c.run_attempt = r.run_attempt AND c.source = 'measured'
+        ) AS total
+        FROM workflow_run r
+        WHERE r.repository_id = ${repositoryId}::uuid AND (${workflow}::text IS NULL OR r.workflow_path = ${workflow}::text)
+          AND r.status = 'completed' AND coalesce(r.conclusion, '') NOT IN ('cancelled', 'skipped')
+          AND NOT EXISTS (
+            SELECT 1 FROM decision d
+            WHERE d.repository_id = r.repository_id AND d.github_run_id = r.github_run_id AND d.run_attempt = r.run_attempt
+              AND d.verdict IN ('block', 'require-approval'))
+        ORDER BY r.github_updated_at DESC
+        LIMIT ${HISTORY_RUNS}
+      ) recent`;
+    return row?.estimate ?? null;
+  };
+  return (await average(workflowPath)) ?? (await average(null)) ?? 0n;
 }
 
 const passed = (c: Counter): boolean =>

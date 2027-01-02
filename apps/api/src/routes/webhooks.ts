@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type { Deps } from '../app.ts';
+import type { Services } from '../app.ts';
 import { HttpProblem } from '../problem.ts';
 import { signedByGitHub } from '../webhooks/signature.ts';
 
@@ -29,7 +29,7 @@ const header = (request: FastifyRequest, name: string): string | undefined => {
  * POST /v1/webhooks/github. The signature is checked on the raw bytes before anything reads them, the delivery is
  * stored once by its id, and GitHub gets 202 at once. The worker does the rest.
  */
-export async function webhooks(app: FastifyInstance, { config, db }: Deps): Promise<void> {
+export async function webhooks(app: FastifyInstance, { config, db }: Services): Promise<void> {
   // Keep the body as bytes, because GitHub signs the bytes. This parser applies to this plugin's routes only.
   app.removeAllContentTypeParsers();
   app.addContentTypeParser('application/json', { parseAs: 'buffer', bodyLimit: WEBHOOK_BODY_LIMIT }, (_request, body, done) => done(null, body));

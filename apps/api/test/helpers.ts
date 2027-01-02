@@ -7,6 +7,7 @@ import pg from 'pg';
 import { type Deps, buildApp } from '../src/app.ts';
 import type { Config } from '../src/config.ts';
 import { type Db, createDb } from '../src/db.ts';
+import { AUDIENCE, testTokens } from './oidc.ts';
 
 export const API_ROOT = join(import.meta.dirname, '..');
 const MIGRATIONS = join(API_ROOT, 'prisma/migrations');
@@ -69,6 +70,7 @@ export const WEBHOOK_SECRET = 'test-webhook-secret-0123456789';
 
 export const testConfig = (over: Partial<Config> = {}): Config => ({
   databaseUrl: 'postgresql://unused',
+  publicUrl: AUDIENCE,
   webhookSecret: WEBHOOK_SECRET,
   worker: false,
   host: '127.0.0.1',
@@ -77,10 +79,10 @@ export const testConfig = (over: Partial<Config> = {}): Config => ({
   ...over,
 });
 
-/** The app on a database of its own, closed when the test ends. */
+/** The app on a database of its own, closed when the test ends. It takes tokens signed with the test key. */
 export async function testApp(t: TestContext, over: Partial<Deps> = {}): Promise<{ app: FastifyInstance; db: Db; url: string }> {
   const database = over.db ? { db: over.db, url: '' } : await testDatabase(t);
-  const app = await buildApp({ config: testConfig(), ...over, db: database.db });
+  const app = await buildApp({ config: testConfig(), tokens: testTokens, ...over, db: database.db });
   t.after(() => app.close());
   return { app, ...database };
 }

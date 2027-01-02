@@ -4,6 +4,8 @@
  */
 import { createHmac, randomUUID } from 'node:crypto';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
+import type { Db } from '../src/db.ts';
+import { drain } from '../src/webhooks/worker.ts';
 import { WEBHOOK_SECRET } from './helpers.ts';
 
 export const sign = (body: string | Buffer, secret = WEBHOOK_SECRET): string => `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
@@ -170,3 +172,28 @@ export const workflowJobEvent = ({
   installation: { id: INSTALLATION_ID, node_id: 'MDIzOkludGVncmF0aW9uSW5zdGFsbGF0aW9uMTAwMQ==' },
   sender: SENDER,
 });
+
+export const BETA = { login: 'beta', id: 502, node_id: 'O_beta', type: 'Organization', site_admin: false };
+export const BETA_APP: Repo = { id: 9101, name: 'app', private: true };
+
+/**
+ * The App installed on acme with acme/app and acme/site, and on beta with beta/app, as the webhooks tell the
+ * server. A run of each default branch is known, so the server knows that the default branch is main.
+ */
+export async function installed(app: FastifyInstance, db: Db): Promise<void> {
+  const beta = installationEvent('created', [], { id: 2001 });
+  const betaInstallation = { ...beta, installation: { ...beta.installation, account: BETA, target_id: BETA.id }, repositories: [{ id: BETA_APP.id, node_id: 'R_beta_app', name: 'app', full_name: 'beta/app', private: true }] };
+  const events: [string, object][] = [
+    ['installation', installationEvent('created', [APP, SITE])],
+    ['installation', betaInstallation],
+    // Still running, so that they cost nothing in the history of the workflow.
+    ['workflow_run', workflowRunEvent({ id: 1, status: 'in_progress', conclusion: null, updatedAt: '2027-01-01T00:00:00Z' })],
+    ['workflow_run', workflowRunEvent({ id: 2, repo: SITE, status: 'in_progress', conclusion: null, updatedAt: '2027-01-01T00:00:00Z' })],
+  ];
+  for (const [event, payload] of events) {
+    const res = await deliver(app, event, payload);
+    if (res.statusCode !== 202) throw new Error(`${event} was refused: ${res.body}`);
+  }
+  await drain(db);
+  if ((await db.webhookDelivery.count({ where: { status: { not: 'done' } } })) > 0) throw new Error('a setup webhook failed');
+}

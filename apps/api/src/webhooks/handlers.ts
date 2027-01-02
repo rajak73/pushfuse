@@ -1,3 +1,4 @@
+import { settleRun } from '../budgets/settle.ts';
 import type { Tx } from '../db.ts';
 import { recordJobCost } from '../ledger.ts';
 import { knownInstallation, syncInstallation, upsertOrg, upsertRepository } from '../tenants.ts';
@@ -72,6 +73,8 @@ async function onWorkflowRun(tx: Tx, p: Fields): Promise<void> {
       status = EXCLUDED.status, conclusion = EXCLUDED.conclusion, started_at = COALESCE(EXCLUDED.started_at, workflow_run.started_at),
       actor = EXCLUDED.actor, triggering_actor = EXCLUDED.triggering_actor, github_updated_at = EXCLUDED.github_updated_at, updated_at = now()
     WHERE workflow_run.github_updated_at <= EXCLUDED.github_updated_at`;
+  // The run is over, so what it held gives way to what its jobs were measured to cost.
+  if (r.status === 'completed') await settleRun(tx, repositoryId, r.id, r.attempt, 'run');
 }
 
 async function onWorkflowJob(tx: Tx, p: Fields): Promise<void> {
@@ -93,4 +96,6 @@ async function onWorkflowJob(tx: Tx, p: Fields): Promise<void> {
   if (j.status !== 'completed') return;
   if (j.completedAt === null) throw new PayloadError('workflow_job.completed_at should be a date and time');
   await recordJobCost(tx, { ...tenant, job: { ...j, completedAt: j.completedAt } });
+  // A job whose webhook comes after its run's adds to what the run was settled at.
+  await settleRun(tx, tenant.repositoryId, j.runId, j.runAttempt, 'job');
 }

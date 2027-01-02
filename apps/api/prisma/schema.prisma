@@ -18,17 +18,23 @@ enum AccountKind {
 
 /// A GitHub account, a user or an organization, that installed the GitHub App. It pays for the minutes.
 model Org {
-  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  githubAccountId BigInt         @unique @map("github_account_id")
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  githubAccountId BigInt              @unique @map("github_account_id")
   login           String
   kind            AccountKind
-  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
   installations   Installation[]
   repositories    Repository[]
   workflowRuns    WorkflowRun[]
   jobs            Job[]
   costEntries     CostEntry[]
+  budgets         Budget[]
+  budgetWindows   BudgetWindow[]
+  windowPushes    WindowPush[]
+  decisions       Decision[]
+  reservations    Reservation[]
+  heldWindows     ReservationWindow[]
 
   @@map("org")
 }
@@ -71,6 +77,9 @@ model Repository {
   workflowRuns   WorkflowRun[]
   jobs           Job[]
   costEntries    CostEntry[]
+  budgets        Budget[]
+  decisions      Decision[]
+  reservations   Reservation[]
 
   @@index([orgId])
   @@map("repository")
@@ -193,4 +202,170 @@ model CostEntry {
   @@index([githubRunId, runAttempt])
   @@index([orgId, occurredAt])
   @@map("cost_entry")
+}
+
+enum BudgetScope {
+  org
+  repository
+  branch
+}
+
+enum BudgetPeriod {
+  hour
+  day
+  month
+}
+
+enum OnExceed {
+  warn
+  block
+}
+
+/// A limit on what runs may cost or how many pushes may start them, in each calendar hour, day or month (UTC).
+/// An org budget counts every repository of the account, a repository budget one repository, and a branch budget
+/// each branch of one repository on its own, except the default branch.
+model Budget {
+  id             String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId          String         @map("org_id") @db.Uuid
+  org            Org            @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  /// Null for an org budget, set for the others.
+  repositoryId   String?        @map("repository_id") @db.Uuid
+  repository     Repository?    @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  scope          BudgetScope
+  period         BudgetPeriod
+  onExceed       OnExceed       @map("on_exceed")
+  /// At least one of the two limits is set.
+  limitUsdMicros BigInt?        @map("limit_usd_micros")
+  limitPushes    Int?           @map("limit_pushes")
+  /// A disabled budget no longer applies. Its windows stay, so that past decisions can still be explained.
+  disabledAt     DateTime?      @map("disabled_at") @db.Timestamptz(3)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  windows        BudgetWindow[]
+
+  @@index([orgId])
+  @@map("budget")
+}
+
+/// What a budget has used in one window. It changes only by a conditional UPDATE that adds a run, so two runs
+/// can never both take the last of a limit.
+model BudgetWindow {
+  id            String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId         String              @map("org_id") @db.Uuid
+  org           Org                 @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  budgetId      String              @map("budget_id") @db.Uuid
+  budget        Budget              @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  /// The branch, for a branch budget. Empty for the others, so that the unique key needs no NULL.
+  branch        String              @default("")
+  windowStart   DateTime            @map("window_start") @db.Timestamptz(3)
+  /// What the runs in this window hold: their estimate while they run, then what they were measured to cost.
+  usedUsdMicros BigInt              @default(0) @map("used_usd_micros")
+  pushes        Int                 @default(0)
+  pushKeys      WindowPush[]
+  reservations  ReservationWindow[]
+
+  @@unique([budgetId, branch, windowStart])
+  @@map("budget_window")
+}
+
+/// The pushes a window has counted, as "<repository id>:<branch>:<commit>", so that the workflows one push
+/// starts, and their re-runs, count as one push.
+model WindowPush {
+  orgId     String       @map("org_id") @db.Uuid
+  org       Org          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  windowId  String       @map("window_id") @db.Uuid
+  window    BudgetWindow @relation(fields: [windowId], references: [id], onDelete: Cascade)
+  push      String
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@id([windowId, push])
+  @@map("window_push")
+}
+
+enum Verdict {
+  allow
+  warn
+  block
+  require_approval @map("require-approval")
+}
+
+/// One answer to POST /v1/decisions, kept with what it was based on so that it can be explained again. A run
+/// attempt gets one answer, however often and with whatever key it asks.
+model Decision {
+  id             String       @id @db.Uuid
+  orgId          String       @map("org_id") @db.Uuid
+  org            Org          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repositoryId   String       @map("repository_id") @db.Uuid
+  repository     Repository   @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  /// The caller's Idempotency-Key. A request with a key the repository used before gets the same answer.
+  idempotencyKey String       @map("idempotency_key")
+  githubRunId    BigInt       @map("github_run_id")
+  runAttempt     Int          @map("run_attempt")
+  /// The run as the OIDC token described it: repository, ref, branch, commit, event, actor and workflow.
+  subject        Json
+  /// SHA-256 of the subject and the estimate.
+  inputsHash     String       @map("inputs_hash")
+  verdict        Verdict
+  rule           String?
+  explanation    String
+  /// The answer as it was sent.
+  response       Json
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  reservation    Reservation?
+
+  @@unique([repositoryId, idempotencyKey])
+  @@unique([repositoryId, githubRunId, runAttempt])
+  @@map("decision")
+}
+
+enum ReservationStatus {
+  held
+  committed
+  released
+}
+
+/// What a run holds of its budgets. Held while it runs, committed once it finishes, at what it was measured to
+/// cost, or at the estimate when it is not heard of again before it expires; released when it is given back.
+model Reservation {
+  id                String              @id @db.Uuid
+  orgId             String              @map("org_id") @db.Uuid
+  org               Org                 @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repositoryId      String              @map("repository_id") @db.Uuid
+  repository        Repository          @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  decisionId        String              @unique @map("decision_id") @db.Uuid
+  decision          Decision            @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  githubRunId       BigInt              @map("github_run_id")
+  runAttempt        Int                 @map("run_attempt")
+  /// What it holds in each of its windows now.
+  usdMicros         BigInt              @map("usd_micros")
+  estimateUsdMicros BigInt              @map("estimate_usd_micros")
+  status            ReservationStatus   @default(held)
+  expiresAt         DateTime            @map("expires_at") @db.Timestamptz(3)
+  /// When the measured cost took the estimate's place. Later jobs of the same run adjust it again.
+  measuredAt        DateTime?           @map("measured_at") @db.Timestamptz(3)
+  createdAt         DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime            @default(now()) @map("updated_at") @db.Timestamptz(3)
+  windows           ReservationWindow[]
+
+  @@index([status, expiresAt])
+  @@index([repositoryId, githubRunId, runAttempt])
+  @@map("reservation")
+}
+
+/// What one reservation added to one window.
+model ReservationWindow {
+  orgId         String       @map("org_id") @db.Uuid
+  org           Org          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  reservationId String       @map("reservation_id") @db.Uuid
+  reservation   Reservation  @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  windowId      String       @map("window_id") @db.Uuid
+  window        BudgetWindow @relation(fields: [windowId], references: [id], onDelete: Cascade)
+  usdMicros     BigInt       @map("usd_micros")
+  /// The run's push key in this window.
+  push          String
+  /// Whether this reservation is the one the push counts for. On release it passes to another that shares it.
+  countsPush    Boolean      @map("counts_push")
+
+  @@id([reservationId, windowId])
+  @@index([windowId, push])
+  @@map("reservation_window")
 }

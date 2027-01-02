@@ -1,6 +1,8 @@
 /** How the server is set up, all from environment variables, checked once at start. */
 export interface Config {
   databaseUrl: string;
+  /** The address the action calls. Its origin is the audience every OIDC token has to be made for. */
+  publicUrl: string;
   /** The GitHub App's webhook secret, which signs every delivery. */
   webhookSecret: string;
   /** Whether this process also works through the webhook queue. Any number of processes may. */
@@ -11,6 +13,13 @@ export interface Config {
 }
 
 export class ConfigError extends Error {}
+
+/** https, or plain http on this machine only, because an OIDC token is a bearer credential. */
+function isServerUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+}
 
 /** A short secret could be guessed from signed deliveries. */
 const MIN_SECRET = 16;
@@ -26,6 +35,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   };
 
   const databaseUrl = need('DATABASE_URL');
+  const publicUrl = need('PUSHFUSE_PUBLIC_URL');
+  if (publicUrl && !isServerUrl(publicUrl)) problems.push(`PUSHFUSE_PUBLIC_URL should be the https address the action calls, not "${publicUrl}"`);
   const webhookSecret = need('PUSHFUSE_WEBHOOK_SECRET');
   if (webhookSecret && webhookSecret.length < MIN_SECRET) problems.push(`PUSHFUSE_WEBHOOK_SECRET should be at least ${MIN_SECRET} characters`);
   const worker = env.PUSHFUSE_WORKER?.trim() || 'on';
@@ -36,5 +47,5 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   if (!LOG_LEVELS.includes(logLevel)) problems.push(`LOG_LEVEL should be one of ${LOG_LEVELS.join(', ')}, not "${env.LOG_LEVEL}"`);
 
   if (problems.length) throw new ConfigError(`The server cannot start: ${problems.join('; ')}.`);
-  return { databaseUrl, webhookSecret, worker: worker === 'on', host: env.HOST?.trim() || '0.0.0.0', port, logLevel };
+  return { databaseUrl, publicUrl, webhookSecret, worker: worker === 'on', host: env.HOST?.trim() || '0.0.0.0', port, logLevel };
 }

@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { FastifyBaseLogger } from 'fastify';
+import { expireReservations } from '../budgets/settle.ts';
 import type { Db } from '../db.ts';
 import { handle } from './handlers.ts';
 import { PayloadError } from './payloads.ts';
@@ -69,11 +70,16 @@ export async function drain(db: Db, log?: FastifyBaseLogger, signal?: AbortSigna
   return taken;
 }
 
-/** Drain, wait, and drain again until the signal says stop. A database outage is logged and waited out. */
+/**
+ * Drain, wait, and drain again until the signal says stop, and commit reservations whose runs were not heard of
+ * again in time. A database outage is logged and waited out.
+ */
 export async function runWorker(db: Db, log: FastifyBaseLogger, signal: AbortSignal, intervalMs = 1000): Promise<void> {
   while (!signal.aborted) {
     try {
       await drain(db, log, signal);
+      const expired = await expireReservations(db, new Date());
+      if (expired) log.info({ expired }, 'reservations expired at their estimate');
     } catch (error) {
       log.error({ err: error }, 'webhook worker could not reach the database');
     }

@@ -1,8 +1,30 @@
 import { PrismaPg } from '@prisma/adapter-pg';
-import { type Prisma, PrismaClient } from './generated/prisma/client.ts';
+import { Prisma, PrismaClient } from './generated/prisma/client.ts';
 
 export type Db = PrismaClient;
 /** The client inside a transaction. Code that takes one never commits on its own. */
 export type Tx = Prisma.TransactionClient;
 
 export const createDb = (databaseUrl: string): Db => new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+
+/** Postgres gave up on the transaction so that another could go on: a deadlock or a serialization failure. */
+const GAVE_UP = new Set(['40P01', '40001']);
+
+export function isRetryable(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === 'P2034') return true;
+  // Raw queries report the Postgres code through the driver adapter instead.
+  const cause = (error.meta as { driverAdapterError?: { cause?: { originalCode?: unknown } } } | undefined)?.driverAdapterError?.cause;
+  return typeof cause?.originalCode === 'string' && GAVE_UP.has(cause.originalCode);
+}
+
+/** Run a transaction again when Postgres gave up on it, a few times, as Postgres expects the client to. */
+export async function retrying<T>(work: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work();
+    } catch (error) {
+      if (attempt >= attempts || !isRetryable(error)) throw error;
+    }
+  }
+}

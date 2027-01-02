@@ -1,4 +1,7 @@
-import type { Tx } from './db.ts';
+import type { RunIdentity } from './auth/oidc.ts';
+import type { Asker } from './budgets/decide.ts';
+import type { Db, Tx } from './db.ts';
+import { HttpProblem } from './problem.ts';
 import type { Account, InstallationInfo, RepositoryInfo } from './webhooks/payloads.ts';
 
 /** The account's row, made the first time the server hears of it. A renamed account keeps its row. */
@@ -58,4 +61,21 @@ export async function upsertRepository(tx: Tx, orgId: string, installationId: st
     select: { id: true },
   });
   return id;
+}
+
+/**
+ * The repository a run's token names, if the App is installed on it and active. The token's owner has to be the
+ * account the server knows the repository under, so a repository that moved to another account is not let in on
+ * its old account's budgets.
+ */
+export async function askerFor(db: Db, run: RunIdentity): Promise<Asker> {
+  const repo = await db.repository.findUnique({
+    where: { githubRepoId: run.repositoryId },
+    select: { id: true, orgId: true, defaultBranch: true, removedAt: true, org: { select: { githubAccountId: true } }, installation: { select: { suspendedAt: true, removedAt: true } } },
+  });
+  if (!repo || repo.org.githubAccountId !== run.ownerId || repo.removedAt || !repo.installation || repo.installation.removedAt) {
+    throw new HttpProblem(403, 'Forbidden', `The PushFuse App is not installed on ${run.repository}, or GitHub has not told this server yet.`);
+  }
+  if (repo.installation.suspendedAt) throw new HttpProblem(403, 'Forbidden', `The PushFuse App is suspended on ${run.owner}.`);
+  return { orgId: repo.orgId, repositoryId: repo.id, defaultBranch: repo.defaultBranch, run };
 }
